@@ -235,6 +235,8 @@ class CTCATSESampler:
         fusion_device: torch.device,
         trace_callback: Callable[[str, dict], None] | None = None,
         trace_step: tuple[int, int] | None = None,
+        focused_trace: tuple[int, dict[str, torch.Tensor]] | None = None,
+        trace_distributions: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         with timer("ctca.forward.master"):
             master_logits = forward_token_logits(
@@ -300,10 +302,23 @@ class CTCATSESampler:
             blocked = torch.where(generation_masks, canvas.shape[1], columns)
             next_blocked = blocked.flip(1).cummin(dim=1).values.flip(1)
             masked_slots_to_right = next_blocked[active_mask] - active_positions[:, 1] - 1
+            projection_trace = None
+            if focused_trace is not None:
+                sample_index, projection_trace = focused_trace
+                rows = (active_positions[:, 0] == sample_index).nonzero(as_tuple=True)[0]
+                projection_trace["rows"] = rows.to(fusion_device)
+                projection_trace["masked_slots_to_right"] = masked_slots_to_right[
+                    rows
+                ].to(fusion_device)
+                if trace_distributions:
+                    projection_trace["spatial_auxiliary"] = spatial_auxiliary.index_select(
+                        0, projection_trace["rows"]
+                    )
             projected_auxiliary = self.aligner.project_spatial_probabilities(
                 self._aligner_auxiliary_id,
                 spatial_auxiliary,
                 masked_slots_to_right=masked_slots_to_right,
+                projection_trace=projection_trace,
             )
             if (projected_auxiliary.sum(dim=-1) <= 0).any():
                 raise ValueError("CTCA projection produced an empty active distribution")
@@ -355,6 +370,8 @@ class CTCATSESampler:
         weight_temperature: float = 1.0,
         normalize_entropy: bool = True,
         trace_callback: Callable[[str, dict], None] | None = None,
+        trace_sample_index: int | None = None,
+        trace_distributions: bool = False,
     ) -> torch.Tensor:
         """Generate on the master grid while projecting the auxiliary model."""
         if not inputs:
@@ -372,6 +389,15 @@ class CTCATSESampler:
                 "weighting_mode must be 'static', 'online_entropy', "
                 "or 'per_token_margin'"
             )
+        if trace_sample_index is not None and (
+            trace_callback is None
+            or selection_mode != "tse"
+            or not 0 <= trace_sample_index < len(inputs)
+        ):
+            raise ValueError("Commit tracing needs a callback and a valid TSE batch index")
+        if trace_distributions and trace_sample_index is None:
+            raise ValueError("Full distributions require a trace batch index")
+        full_trace_callback = trace_callback if trace_sample_index is None else None
 
         with timer("ctca.sample.prepare_prompts"):
             prompts = [
@@ -400,8 +426,8 @@ class CTCATSESampler:
             canvas, attention_mask, prompt_lens = initialize_canvas(
                 prompts, max_new_tokens, mask_id, master_pad_id
             )
-        if trace_callback is not None:
-            trace_callback(
+        if full_trace_callback is not None:
+            full_trace_callback(
                 "canvas",
                 {
                     "phase": "initial",
@@ -441,6 +467,7 @@ class CTCATSESampler:
                 projection_range = all_slots if weighting_mode == "online_entropy" else block
 
                 for step_index, counts in enumerate(transfer_counts.unbind(dim=1)):
+                    projection_trace = {} if trace_sample_index is not None else None
                     master_probabilities, auxiliary_probabilities, active_positions = (
                         self._forward_aligned_probabilities(
                             canvas,
@@ -454,8 +481,14 @@ class CTCATSESampler:
                             temperature_master=temperature_master,
                             temperature_auxiliary=temperature_auxiliary,
                             fusion_device=target_device,
-                            trace_callback=trace_callback,
+                            trace_callback=full_trace_callback,
                             trace_step=(block_index, step_index),
+                            focused_trace=(
+                                (trace_sample_index, projection_trace)
+                                if projection_trace is not None
+                                else None
+                            ),
+                            trace_distributions=trace_distributions,
                         )
                     )
                     if capture_logits:
@@ -482,7 +515,7 @@ class CTCATSESampler:
                                 master_probabilities, auxiliary_probabilities, weights_master
                             )
                             scores, predicted_tokens = fused_confidence(fused)
-                            if trace_callback is not None:
+                            if full_trace_callback is not None:
                                 consensus = distribution_consensus(
                                     scores,
                                     master_probabilities,
@@ -500,8 +533,8 @@ class CTCATSESampler:
                                 selected_probabilities, temperature, remasking
                             )
 
-                    if trace_callback is not None:
-                        trace_callback(
+                    if full_trace_callback is not None:
+                        full_trace_callback(
                             "fusion",
                             {
                                 "step": (block_index, step_index),
@@ -541,8 +574,72 @@ class CTCATSESampler:
                             counts,
                         )
                         canvas = commit_tokens(canvas, selected_positions, selected_tokens)
-                    if trace_callback is not None:
-                        trace_callback(
+                    if projection_trace is not None:
+                        traced_rows = projection_trace["rows"]
+                        sample_commits = selected_positions[:, 0] == trace_sample_index
+                        positions = selected_positions[sample_commits, 1]
+                        token_ids = selected_tokens[sample_commits].to(target_device)
+                        traced_positions = active_positions[
+                            traced_rows.to(self.master_device), 1
+                        ]
+                        local_rows = torch.searchsorted(
+                            traced_positions.contiguous(), positions
+                        ).to(target_device)
+                        rows = traced_rows[local_rows]
+                        row_mass = projection_trace["row_mass"][local_rows]
+                        scale = torch.where(row_mass > 1e-9, row_mass, 1.0)
+                        values = {
+                            "masked_slots_to_right": projection_trace[
+                                "masked_slots_to_right"
+                            ][local_rows].tolist(),
+                            "master_probability": master_probabilities[rows, token_ids].tolist(),
+                            "projected_auxiliary_probability": auxiliary_probabilities[
+                                rows, token_ids
+                            ].tolist(),
+                            "fused_probability": scores[rows].tolist(),
+                            "master_weight": weights_master[rows].tolist(),
+                        }
+                        routes = ("exact_match", "lossless_multi_token", "relative_anchor")
+                        projection = {
+                            route: (projection_trace[route][local_rows, token_ids] / scale).tolist()
+                            for route in routes
+                        }
+                        generation_positions = positions - prompt_lens[trace_sample_index]
+                        commits = [
+                            {
+                                "position": position,
+                                "token_id": token_id,
+                                "token": self.master_tokenizer.decode(
+                                    [token_id],
+                                    skip_special_tokens=False,
+                                    clean_up_tokenization_spaces=False,
+                                ),
+                                **{key: column[index] for key, column in values.items()},
+                                "projection": {
+                                    route: column[index] for route, column in projection.items()
+                                },
+                            }
+                            for index, (position, token_id) in enumerate(
+                                zip(generation_positions.tolist(), token_ids.tolist())
+                            )
+                        ]
+                        event = {
+                            "block": block_index,
+                            "step_in_block": step_index,
+                            "commits": commits,
+                        }
+                        if trace_distributions:
+                            event["distribution_positions"] = (
+                                traced_positions - prompt_lens[trace_sample_index]
+                            ).tolist()
+                            event["distributions"] = (
+                                master_probabilities.index_select(0, traced_rows).cpu(),
+                                projection_trace["spatial_auxiliary"].cpu(),
+                                auxiliary_probabilities.index_select(0, traced_rows).cpu(),
+                            )
+                        trace_callback("commit", event)
+                    if full_trace_callback is not None:
+                        full_trace_callback(
                             "canvas",
                             {
                                 "phase": "next",

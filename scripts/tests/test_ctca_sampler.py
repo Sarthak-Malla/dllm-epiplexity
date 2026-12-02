@@ -112,6 +112,36 @@ def test_ctca_sampler_runs_unequal_vocabularies_and_commits_master_slots():
     auxiliary_probabilities = sampler.last_aligned_probabilities[0][2]
     assert master_probabilities.shape == auxiliary_probabilities.shape
 
+    events = []
+    traced = sampler.sample(
+        [torch.tensor([0]), torch.tensor([0, 1])],
+        auxiliary_inputs=[torch.tensor([0]), torch.tensor([0, 1])],
+        max_new_tokens=2,
+        steps=2,
+        block_size=2,
+        trace_sample_index=1,
+        trace_distributions=True,
+        trace_callback=lambda event, payload: events.append((event, payload)),
+    )
+
+    assert [event for event, _ in events] == ["commit", "commit"]
+    commits = [commit for _, payload in events for commit in payload["commits"]]
+    assert sorted(commit["position"] for commit in commits) == [0, 1]
+    assert events[0][1]["distribution_positions"] == [0, 1]
+    assert len(events[1][1]["distribution_positions"]) == 1
+    for _, payload in events:
+        for matrix, width in zip(payload["distributions"], (5, 6, 5)):
+            assert matrix.shape == (len(payload["distribution_positions"]), width)
+            assert torch.allclose(matrix.sum(dim=1), torch.ones(matrix.shape[0]))
+    for commit in commits:
+        assert commit["token_id"] == traced[1, 2 + commit["position"]].item()
+        assert sum(commit["projection"].values()) == pytest.approx(
+            commit["projected_auxiliary_probability"]
+        )
+        assert commit["fused_probability"] == pytest.approx(
+            (commit["master_probability"] + commit["projected_auxiliary_probability"]) / 2
+        )
+
 
 def test_ctca_sampler_masks_unassigned_model_output_ids():
     master_tokenizer = CharacterTokenizer(["a", "b", "c"], "[MASK]", "[PAD]")

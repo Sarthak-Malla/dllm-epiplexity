@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CTCA probability trace</title>
+<style>
+  :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+  body { max-width: 1050px; margin: 0 auto; padding: 24px 16px; }
+  h1, h2, p { margin: 0 0 .7rem; }
+  h2 { font-size: 1.15rem; }
+  section, details { margin: 1.2rem 0; }
+  label, button { font: inherit; }
+  input, select { font: inherit; max-width: 100%; }
+  input[type="range"] { width: 100%; margin: .35rem 0; }
+  input[type="number"] { width: 8em; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.3rem; }
+  .muted { color: GrayText; }
+  .chart { display: block; width: 100%; height: 270px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: .3rem .5rem; border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent); }
+  td:nth-child(3), th:nth-child(3) { text-align: right; }
+  td { overflow-wrap: anywhere; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #token-form { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+  .swatch { display: inline-block; inline-size: .8em; block-size: .8em; margin-inline-end: .3em; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title"></h1>
+  <p id="question"></p>
+  <p id="reference"></p>
+  <p id="scores" class="muted"></p>
+  <details><summary>Trace response</summary><pre id="response"></pre></details>
+  <section>
+    <button type="button" id="load-probabilities" hidden>Load probabilities from this folder</button>
+    <label for="binary">Open this document's <code>probabilities.bin</code></label>
+    <input type="file" id="binary" accept=".bin">
+    <p id="status" role="status" class="muted"></p>
+  </section>
+  <section>
+    <label for="step" id="step-label"></label>
+    <input type="range" id="step" min="1" value="1">
+    <label for="position">Active generation position</label>
+    <select id="position"></select>
+    <p id="commit"></p>
+  </section>
+  <section id="dist" hidden>
+    <h2>Full vocabulary distributions</h2>
+    <div class="row" id="legend"></div>
+    <canvas id="chart" class="chart" role="img" aria-label="Vocabulary probabilities ranked from highest to lowest on a log scale"></canvas>
+    <div class="row">
+      <label for="series">Vocabulary</label><select id="series"></select>
+      <label for="order">Order</label>
+      <select id="order"><option value="probability">Probability</option><option value="id">Token ID</option></select>
+      <form id="token-form">
+        <label for="token-id">Token ID</label>
+        <input type="number" min="0" step="1" id="token-id" required>
+        <button type="submit">Go</button>
+      </form>
+    </div>
+    <table>
+      <thead><tr><th scope="col">Token ID</th><th scope="col">Vocabulary piece</th><th scope="col">Probability</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="row">
+      <button type="button" id="previous">Previous page</button>
+      <span id="page" aria-live="polite"></span>
+      <button type="button" id="next">Next page</button>
+    </div>
+  </section>
+</main>
+<script id="trace-data" type="application/json">__CTCA_TRACE_DATA__</script>
+<script>
+(() => {
+  const byId = (id) => document.getElementById(id);
+  const data = JSON.parse(byId("trace-data").textContent);
+  const {case: example, trace} = data;
+  const meta = trace.find((event) => event.event === "start");
+  const final = trace.find((event) => event.event === "final");
+  const steps = trace.filter((event) => event.event === "commit");
+  const master = (meta.master_model === "a" ? meta.model_a : meta.model_b).split("/").at(-1);
+  const auxiliary = (meta.master_model === "a" ? meta.model_b : meta.model_a).split("/").at(-1);
+  const labels = ["Master · " + master, "Auxiliary · " + auxiliary + " (spatially aligned, native vocabulary)",
+    "Projected auxiliary · " + auxiliary + " → " + master];
+  const vocab = [data.master_vocab, data.auxiliary_vocab].map((encoding) => {
+    const tokens = [];
+    Object.entries(encoding).forEach(([piece, id]) => { tokens[id] = piece; });
+    return tokens;
+  });
+  const tokenVocab = [vocab[0], vocab[1], vocab[0]];
+  const arms = ["LLaDA baseline", "Dream baseline", "Dream-master CTCA", "LLaDA-master CTCA"];
+  const step = byId("step");
+  const position = byId("position");
+  const series = byId("series");
+  const order = byId("order");
+  const rows = byId("rows");
+  const chart = byId("chart");
+  const loadButton = byId("load-probabilities");
+  const status = byId("status");
+  const probabilityUrl = new URL("probabilities.bin", window.location.href);
+  const pageSize = 24;
+  const colors = ["#3077be", "#b56320", "#15866a"];
+  let readProbabilityRow, serverLoad, rowLoad, vectors, ranked, tokenOrder, page = 0, epoch = 0;
+  const last = steps.flatMap((event) => event.distribution_rows).at(-1);
+  const expectedSize = last.start + last.bytes;
+  const format = (value) => value === 0 ? "0" : value.toExponential(8);
+  const currentStep = () => steps[Number(step.value) - 1];
+
+  loadButton.hidden = !["http:", "https:"].includes(probabilityUrl.protocol);
+  byId("title").textContent = "GSM8K doc " + meta.doc_id + " · " + master + " master";
+  byId("question").textContent = example.question;
+  byId("reference").textContent = "Reference answer " + example.reference;
+  byId("scores").textContent = "Flexible extraction in the four-arm replay · "
+    + arms.map((arm, i) => arm + " " + (example.scores[i] ? "correct" : "wrong")).join(" · ");
+  byId("response").textContent = final.response;
+  labels.forEach((label, i) => {
+    series.add(new Option(label, i));
+    const item = document.createElement("span");
+    const swatch = document.createElement("span");
+    swatch.className = "swatch";
+    swatch.style.background = colors[i];
+    swatch.setAttribute("aria-hidden", "true");
+    item.append(swatch, label);
+    byId("legend").append(item);
+  });
+  step.max = steps.length;
+
+  async function requestServerRow({start, bytes}, signal) {
+    const range = `${start}-${start + bytes - 1}`;
+    const response = await fetch(probabilityUrl, {headers: {Range: `bytes=${range}`}, signal});
+    if (response.status === 200) return response;
+    if (response.status === 206
+        && response.headers.get("Content-Range") === `bytes ${range}/${expectedSize}`) {
+      return response;
+    }
+    await response.body?.cancel();
+    const reason = response.status === 206 ? "Unexpected byte range" : `HTTP ${response.status}`;
+    throw new Error(`${reason} for probabilities.bin. You can choose the file manually.`);
+  }
+
+  function serverRowReader(signal) {
+    let initialRequest;
+    return async (row, rowSignal) => {
+      // Share the first request in case the server sends the full file.
+      initialRequest ??= requestServerRow(row, signal).then(async (response) => {
+        const downloaded = await response.blob();
+        if (response.status === 206) return {start: row.start, packed: downloaded};
+        if (downloaded.size !== expectedSize) {
+          throw new Error("The server's probabilities.bin size does not match this trace.");
+        }
+        return {file: downloaded};
+      });
+      const source = await initialRequest;
+      if (source.file) return source.file.slice(row.start, row.start + row.bytes);
+      if (source.start === row.start) return source.packed;
+      const response = await requestServerRow(row, rowSignal);
+      if (response.status !== 206) {
+        await response.body?.cancel();
+        throw new Error("The server stopped serving byte ranges. Try loading the file again.");
+      }
+      return response.blob();
+    };
+  }
+
+  function showStep() {
+    const event = currentStep();
+    byId("step-label").textContent = "Decoding step " + step.value + " / " + steps.length
+      + " · Block " + (event.block + 1) + " · " + event.commits.length + " commits";
+    position.replaceChildren(...event.distribution_rows.map(({position: slot}) => {
+      const commit = event.commits.find((token) => token.position === slot);
+      return new Option(commit ? slot + " · committed " + JSON.stringify(commit.token) : slot, slot);
+    }));
+    if (event.commits.length) position.value = event.commits[0].position;
+    showPosition();
+  }
+
+  async function showPosition() {
+    const ticket = ++epoch;
+    rowLoad?.abort();
+    const event = currentStep();
+    const slot = Number(position.value);
+    const selected = event.distribution_rows.find((row) => row.position === slot);
+    const commit = event.commits.find((token) => token.position === slot);
+    byId("commit").textContent = commit ? "Committed " + JSON.stringify(commit.token)
+      + " · fused " + format(commit.fused_probability)
+      + " · exact " + format(commit.projection.exact_match)
+      + " · lossless " + format(commit.projection.lossless_multi_token)
+      + " · relative anchor " + format(commit.projection.relative_anchor)
+      + " · right masks " + commit.masked_slots_to_right : "Active position";
+    byId("dist").hidden = true;
+    if (!readProbabilityRow || !selected) return;
+    rowLoad = new AbortController();
+    status.textContent = "Loading probabilities.bin…";
+    try {
+      const packed = await readProbabilityRow(selected, rowLoad.signal);
+      if (ticket !== epoch) return;
+      if (packed.size !== selected.bytes) throw new Error("Compressed probability row size mismatch");
+      const decoded = await new Response(packed.stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer();
+      if (ticket !== epoch) return;
+      const size = event.distribution_widths.reduce((total, width) => total + width, 0);
+      if (decoded.byteLength !== 4 * size) throw new Error("Probability row size mismatch");
+      const values = new Float32Array(decoded);
+      let offset = 0;
+      vectors = event.distribution_widths.map((width) => {
+        const vector = values.subarray(offset, offset + width);
+        offset += width;
+        return vector;
+      });
+      ranked = vectors.map((vector) => vector.slice().sort());
+      byId("dist").hidden = false;
+      status.textContent = "Showing probabilities.bin";
+      showChart();
+      showVocabulary();
+    } catch (error) {
+      if (ticket === epoch) status.textContent = "Could not load the probability row. " + error.message;
+    }
+  }
+
+  function showChart() {
+    if (byId("dist").hidden) return;
+    const width = chart.clientWidth;
+    const height = chart.clientHeight;
+    const dpr = window.devicePixelRatio || 1;
+    chart.width = width * dpr;
+    chart.height = height * dpr;
+    const ctx = chart.getContext("2d");
+    ctx.scale(dpr, dpr);
+    const left = 60, right = width - 12, top = 12, bottom = height - 42;
+    const minPositive = Math.min(...ranked.map((vector) => vector.find((value) => value > 0) ?? 1));
+    const decades = Math.max(5, Math.ceil(-Math.log10(minPositive) / 5) * 5);
+    const color = getComputedStyle(document.body).color;
+    ctx.font = "12px system-ui";
+    ctx.fillStyle = color;
+    for (let i = 0; i <= 5; i++) {
+      const y = top + (bottom - top) * i / 5;
+      ctx.globalAlpha = .16;
+      ctx.strokeStyle = color;
+      ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.fillText(i === 0 ? "1" : "10^−" + (decades * i / 5), 3, y + 4);
+    }
+    for (let i = 0; i <= 4; i++) {
+      const x = left + (right - left) * i / 4;
+      ctx.textAlign = i === 0 ? "left" : i === 4 ? "right" : "center";
+      ctx.fillText((25 * i) + "%", x, bottom + 15);
+    }
+    ctx.textAlign = "center";
+    ctx.fillText("Vocabulary rank percentile", (left + right) / 2, height - 6);
+    ranked.forEach((vector, index) => {
+      ctx.strokeStyle = colors[index];
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash(index === 1 ? [5, 3] : index === 2 ? [2, 3] : []);
+      ctx.beginPath();
+      for (let x = left; x <= right; x++) {
+        const rank = Math.round((x - left) * (vector.length - 1) / (right - left));
+        const p = vector[vector.length - 1 - rank];
+        const logProbability = Math.max(-decades, p > 0 ? Math.log10(p) : -decades);
+        const y = top - (bottom - top) * logProbability / decades;
+        if (x === left) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    });
+  }
+
+  function showVocabulary() {
+    if (!vectors) return;
+    const values = vectors[series.value];
+    tokenOrder = Array.from({length: values.length}, (_, id) => id);
+    if (order.value === "probability") tokenOrder.sort((a, b) => values[b] - values[a] || a - b);
+    byId("token-id").max = values.length - 1;
+    page = 0;
+    showPage();
+  }
+
+  function showPage() {
+    if (!tokenOrder) return;
+    const values = vectors[series.value];
+    const start = page * pageSize;
+    const end = Math.min(start + pageSize, values.length);
+    const elements = tokenOrder.slice(start, end).map((id) => {
+      const row = document.createElement("tr");
+      const piece = tokenVocab[series.value][id];
+      for (const value of [id, piece == null ? "Unassigned" : JSON.stringify(piece), format(values[id])]) {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        row.append(cell);
+      }
+      return row;
+    });
+    rows.replaceChildren(...elements);
+    byId("page").textContent = (start + 1) + "–" + end + " of " + values.length + " tokens";
+    byId("previous").disabled = page === 0;
+    byId("next").disabled = end === values.length;
+  }
+
+  loadButton.addEventListener("click", () => {
+    serverLoad?.abort();
+    serverLoad = new AbortController();
+    readProbabilityRow = serverRowReader(serverLoad.signal);
+    byId("binary").value = "";
+    showPosition();
+  });
+  byId("binary").addEventListener("change", (event) => {
+    serverLoad?.abort();
+    const file = event.target.files[0];
+    if (file?.size === expectedSize) {
+      readProbabilityRow = ({start, bytes}) => file.slice(start, start + bytes);
+    } else {
+      readProbabilityRow = null;
+      status.textContent = "Choose the probabilities.bin saved alongside this viewer.";
+    }
+    showPosition();
+  });
+  step.addEventListener("input", showStep);
+  position.addEventListener("change", showPosition);
+  series.addEventListener("change", showVocabulary);
+  order.addEventListener("change", showVocabulary);
+  byId("previous").addEventListener("click", () => { page--; showPage(); });
+  byId("next").addEventListener("click", () => { page++; showPage(); });
+  byId("token-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const index = tokenOrder.indexOf(Number(byId("token-id").value));
+    if (index >= 0) { page = Math.floor(index / pageSize); showPage(); }
+  });
+  window.addEventListener("resize", showChart);
+  showStep();
+})();
+</script>
+</body>
+</html>

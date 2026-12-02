@@ -2,7 +2,9 @@
 
 import json
 import pickle
+import struct
 import sys
+import zlib
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ from lm_eval.api.instance import Instance
 from lm_eval import evaluator
 
 from dllm.pipelines.tse import eval as tse_eval
+from dllm.pipelines.tse.ctca.distribution_trace import DistributionTrace
 from dllm.pipelines.tse.models import TSEConfig
 
 
@@ -57,6 +60,8 @@ def make_harness():
     harness.tokenizer = FakeTokenizer("master")
     harness.auxiliary_tokenizer = FakeTokenizer("auxiliary")
     harness._progress_wandb_run = None
+    harness._ctca_trace_path = None
+    harness._distribution_trace = None
     return harness
 
 
@@ -106,6 +111,60 @@ def test_union_output_uses_exact_strings_and_existing_stop_sequences():
     requests = [Instance("generate_until", {}, ("question", {"until": [" STOP"]}), 0)]
 
     assert harness.generate_until(requests) == [" counter is"]
+
+
+def test_ctca_eval_writes_trace_only_for_the_requested_document(tmp_path):
+    harness = make_harness()
+    harness._ctca_trace_path = tmp_path / "trace.jsonl"
+    harness._ctca_trace_doc_id = 23
+    harness.tokenizer.mask_token_id = 12
+
+    def sample(prompts, **kwargs):
+        if len(prompts) == 2:
+            assert kwargs["trace_sample_index"] == 1
+            kwargs["trace_callback"]("commit", {"commits": []})
+        else:
+            assert "trace_callback" not in kwargs
+        return torch.tensor([[7, 1, 10, 4, 4]] * len(prompts))
+
+    harness.sampler = SimpleNamespace(sample=sample)
+    requests = [
+        Instance("generate_until", {}, ("question", {}), 0, ("gsm8k_cot", doc_id, 1))
+        for doc_id in (22, 23, 24)
+    ]
+
+    assert harness.generate_until(requests) == ["first"] * 3
+    records = [json.loads(line) for line in harness._ctca_trace_path.read_text().splitlines()]
+    assert [record["event"] for record in records] == ["start", "commit", "final"]
+    assert all(record["doc_id"] == 23 for record in records)
+    assert records[-1]["response"] == "first"
+
+
+def test_full_trace_exports_original_doc_id_and_complete_probability_rows(tmp_path):
+    cases = [{"doc_id": 11}, {"doc_id": 27}]
+    manifest = tmp_path / "cases.json"
+    manifest.write_text(json.dumps({"gsm8k_cot": [11, 27], "cases": cases}))
+    tokenizer = SimpleNamespace(get_vocab=lambda: {"a": 0, "b": 1})
+    writer = DistributionTrace(tmp_path, manifest, tokenizer, tokenizer)
+    writer.write(1, "start", {})
+    writer.write(1, "commit", {
+        "distribution_positions": [6, 9],
+        "distributions": (
+            torch.tensor([[1., 0.], [.25, .75]]),
+            torch.tensor([[.5, .5, 0.], [.125, .25, .625]]),
+            torch.tensor([[.75, .25], [0., 1.]]),
+        ),
+    })
+    writer.write(1, "final", {"response": "<example>"})
+
+    directory = tmp_path / "doc-27"
+    position = json.loads((directory / "trace.jsonl").read_text().splitlines()[1])
+    assert position["doc_id"] == 27
+    assert position["distribution_widths"] == [2, 3, 2]
+    row = position["distribution_rows"][1]
+    raw = (directory / "probabilities.bin").read_bytes()[row["start"]:row["start"] + row["bytes"]]
+    assert struct.unpack("<7f", zlib.decompress(raw)) == (.25, .75, .125, .25, .625, 0., 1.)
+    assert "\\u003cexample>" in (directory / "trace.html").read_text()
 
 
 @pytest.mark.parametrize(

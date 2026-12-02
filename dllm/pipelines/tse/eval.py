@@ -5,8 +5,10 @@ Run with:
 """
 
 import atexit
+import json
 import os
 import time
+from functools import partial
 
 import accelerate
 import torch
@@ -17,6 +19,7 @@ from lm_eval.api.registry import register_model
 from lm_eval.models.utils import handle_stop_sequences
 from tqdm import tqdm
 
+from dllm.pipelines.tse.ctca.distribution_trace import DistributionTrace
 from dllm.pipelines.tse.loader import (
     build_tse_sampler,
     load_tse_baseline,
@@ -120,6 +123,20 @@ class TSEEvalHarness(LM):
                 "The single-checkpoint control uses greedy tokens, max-probability "
                 "position ranking, and deterministic transfers"
             )
+        self._ctca_trace_path = kwargs.get("ctca_trace_path")
+        self._ctca_trace_doc_id = int(kwargs.get("ctca_trace_doc_id", 0))
+        distribution_dir = kwargs.get("ctca_distribution_dir")
+        trace_manifest = kwargs.get("ctca_trace_manifest")
+        if self.config.ctca_commitment_mode == "union" and (
+            self._ctca_trace_path or distribution_dir or self.config.capture_logits
+        ):
+            raise ValueError("Projected logit capture and commit tracing require CTCA projection mode")
+        if bool(distribution_dir) != bool(trace_manifest):
+            raise ValueError("Full tracing requires an output directory and sample manifest")
+        if (self._ctca_trace_path or distribution_dir) and (
+            not self.config.ctca_enabled or self.selection_mode != "tse"
+        ):
+            raise ValueError("Commit tracing requires CTCA and TSE selection")
         self._progress_wandb_enabled = _as_bool(
             kwargs.get("progress_wandb", False)
         )
@@ -150,6 +167,8 @@ class TSEEvalHarness(LM):
         self.batch_size = int(kwargs.get("batch_size", 1))
         if self.batch_size < 1:
             raise ValueError("batch_size must be positive")
+        if distribution_dir and self.batch_size != 1:
+            raise ValueError("Full CTCA tracing requires batch_size=1")
 
         if single_model:
             self.sampler = load_tse_baseline(self.config)
@@ -164,6 +183,11 @@ class TSEEvalHarness(LM):
             self.tokenizer = self.sampler.tokenizer
             self.auxiliary_tokenizer = None
             self.device = self.sampler.model_a_device
+        self._distribution_trace = None
+        if distribution_dir:
+            self._distribution_trace = DistributionTrace(
+                distribution_dir, trace_manifest, self.tokenizer, self.auxiliary_tokenizer
+            )
         if self._progress_wandb_enabled and self.rank == 0:
             self._init_progress_wandb()
 
@@ -313,6 +337,12 @@ class TSEEvalHarness(LM):
             outputs.append(answer[:end])
         return outputs
 
+    def _write_ctca_trace(self, event: str, payload: dict) -> None:
+        record = {"event": event, "doc_id": self._ctca_trace_doc_id, **payload}
+        mode = "w" if event == "start" else "a"
+        with open(self._ctca_trace_path, mode, encoding="utf-8") as trace_file:
+            trace_file.write(json.dumps(record) + "\n")
+
     @torch.no_grad()
     def generate_until(self, requests: list[Instance]) -> list[str]:
         outputs = []
@@ -327,6 +357,37 @@ class TSEEvalHarness(LM):
             batch = requests[start : start + self.batch_size]
             contexts, generation_kwargs = zip(*[instance.args for instance in batch])
             prompts, sampler_inputs = self._encode_prompts(contexts)
+            trace_index = None
+            trace_callback = self._write_ctca_trace
+            if self._distribution_trace is not None:
+                trace_index = 0
+                trace_callback = partial(self._distribution_trace.write, batch[0].doc_id)
+                sampler_inputs["trace_distributions"] = True
+            elif self._ctca_trace_path:
+                trace_index = next(
+                    (
+                        index for index, request in enumerate(batch)
+                        if request.doc_id == self._ctca_trace_doc_id
+                    ),
+                    None,
+                )
+            if trace_index is not None:
+                sampler_inputs.update(
+                    trace_callback=trace_callback, trace_sample_index=trace_index
+                )
+                trace_callback(
+                    "start",
+                    {
+                        "master_model": self.config.master_model,
+                        "model_a": self.config.model_a_path,
+                        "model_b": self.config.model_b_path,
+                        "relative_projection_mode": self.config.ctca_projection_mode,
+                        "max_new_tokens": self.config.max_new_tokens,
+                        "master_mask_id": self.tokenizer.mask_token_id,
+                        "master_prompt_ids": prompts[trace_index].tolist(),
+                        "auxiliary_prompt_ids": sampler_inputs["auxiliary_inputs"][trace_index].tolist(),
+                    },
+                )
             generated = self.sampler.sample(
                 prompts,
                 **sampler_inputs,
@@ -349,6 +410,15 @@ class TSEEvalHarness(LM):
                 normalize_entropy=self.config.normalize_entropy,
             )
             batch_outputs = self._decode_outputs(generated, prompts, generation_kwargs)
+            if trace_index is not None:
+                prompt_length = prompts[trace_index].numel()
+                trace_callback(
+                    "final",
+                    {
+                        "generation_token_ids": generated[trace_index, prompt_length:].tolist(),
+                        "response": batch_outputs[trace_index],
+                    },
+                )
             outputs.extend(batch_outputs)
             batch_seconds = time.perf_counter() - batch_start_time
             if self._progress_wandb_run is not None and (

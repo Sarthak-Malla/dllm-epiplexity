@@ -448,8 +448,10 @@ def test_first_piece_projection_uses_all_mass_only_when_the_encoding_fits(
     # xmeters can only be tokenized lossily by this master tokenizer.
     probabilities = torch.tensor([[0.5, 0.25, 0.25, 0, 0, 0, 0]] * 3)
     probabilities = torch.cat((probabilities, torch.eye(7)[4:5]))
+    trace = {"rows": torch.tensor([0, 1, 2])}
     projected = aligner.project_spatial_probabilities(
-        "aux", probabilities, masked_slots_to_right=torch.tensor([0, 1, 2, 5])
+        "aux", probabilities, masked_slots_to_right=torch.tensor([0, 1, 2, 5]),
+        projection_trace=trace,
     )
     relative = aligner.project_spatial_probabilities("aux", probabilities)
     kilo_fallback = aligner.project_spatial_probabilities("aux", torch.eye(7)[1:2])[0]
@@ -462,6 +464,12 @@ def test_first_piece_projection_uses_all_mass_only_when_the_encoding_fits(
     assert torch.allclose(projected[3], relative[3])
     assert torch.allclose(projected.sum(dim=-1), torch.ones(4))
     assert aligner.projection_diagnostics("aux")["first_piece_matches"] == 2
+    assert torch.allclose(trace["exact_match"], (0.25 * cent).expand(3, -1))
+    assert torch.allclose(trace["lossless_multi_token"][0], torch.zeros_like(cent))
+    assert torch.allclose(trace["lossless_multi_token"][1], 0.5 * cent)
+    assert torch.allclose(trace["lossless_multi_token"][2], 0.5 * cent + 0.25 * kilo)
+    mass = trace["exact_match"] + trace["lossless_multi_token"] + trace["relative_anchor"]
+    assert torch.allclose(mass / trace["row_mass"][:, None], projected[:3])
 
 
 def test_first_piece_requires_an_assigned_master_token_id():

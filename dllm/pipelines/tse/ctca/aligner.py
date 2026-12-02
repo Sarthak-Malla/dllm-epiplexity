@@ -298,8 +298,9 @@ class CrossTokenizerAligner:
         spatial_probabilities: torch.Tensor,
         *,
         masked_slots_to_right: torch.Tensor | None = None,
+        projection_trace: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Project aligned rows, using first pieces when consecutive right slots fit."""
+        """Project aligned rows and optionally record route mass for trace rows."""
         try:
             registration = self.auxiliary_models[auxiliary_id]
         except KeyError as error:
@@ -362,13 +363,33 @@ class CrossTokenizerAligner:
                     normalize=False,
                     master_token_mask=self.master_token_mask,
                 )
-            projected.index_add_(
-                1,
-                matches.master_ids.to(device),
-                probabilities.index_select(1, matches.auxiliary_ids.to(device)).float(),
-            )
+            direct_ids = matches.master_ids.to(device)
+            direct_mass = probabilities.index_select(
+                1, matches.auxiliary_ids.to(device)
+            ).float()
+            if projection_trace is not None:
+                rows = projection_trace["rows"]
+                relative = projected.index_select(0, rows)
+                projection_trace["relative_anchor"] = relative
+                projection_trace["exact_match"] = (
+                    torch.zeros_like(relative).index_add_(
+                        1, direct_ids, direct_mass.index_select(0, rows)
+                    )
+                )
+                projection_trace["lossless_multi_token"] = torch.zeros_like(relative)
+                if prefix_mass is not None:
+                    projection_trace["lossless_multi_token"].index_add_(
+                        1,
+                        matches.prefix_master_ids.to(device),
+                        prefix_mass.index_select(0, rows).float(),
+                    )
+            projected.index_add_(1, direct_ids, direct_mass)
             if prefix_mass is not None:
                 projected.index_add_(
                     1, matches.prefix_master_ids.to(device), prefix_mass.float()
+                )
+            if projection_trace is not None:
+                projection_trace["row_mass"] = projected.index_select(0, rows).sum(
+                    dim=-1
                 )
             return normalize_projection_rows(projected)
