@@ -86,6 +86,7 @@ class TSEEvalHarness(LM):
             weight_temperature=float(kwargs.get("weight_temperature", 1.0)),
             normalize_entropy=_as_bool(kwargs.get("normalize_entropy", True)),
             ctca_enabled=_as_bool(kwargs.get("ctca_enabled", False)),
+            ctca_commitment_mode=kwargs.get("ctca_commitment_mode", "projection"),
             master_model=kwargs.get("master_model", "a"),
             ctca_cache_dir=kwargs.get("ctca_cache_dir", ".cache/ctca"),
             ctca_force_rebuild=_as_bool(
@@ -206,6 +207,7 @@ class TSEEvalHarness(LM):
             "steps": self.config.steps,
             "block_size": self.config.block_size,
             "ctca_enabled": self.config.ctca_enabled,
+            "ctca_commitment_mode": self.config.ctca_commitment_mode,
             "ctca_anchor_temperature": self.config.ctca_anchor_temperature,
             "ctca_projection_temperature": self.config.ctca_projection_temperature,
             "ctca_projection_mode": self.config.ctca_projection_mode,
@@ -272,27 +274,29 @@ class TSEEvalHarness(LM):
 
     def _decode_outputs(
         self,
-        generated: torch.Tensor,
+        generated: torch.Tensor | list[str],
         prompts: list[torch.Tensor],
         generation_kwargs: tuple[dict, ...],
     ) -> list[str]:
-        stop_ids = {
-            getattr(self.tokenizer, "eos_token_id", None),
-            getattr(self.tokenizer, "eot_token_id", None),
-        }
-        suffixes = []
-        for row, prompt in zip(generated.tolist(), prompts):
-            start = prompt.numel()
-            suffix = row[start : start + self.config.max_new_tokens]
-            end = next(
-                (i for i, token_id in enumerate(suffix) if token_id in stop_ids),
-                len(suffix),
+        if isinstance(generated, torch.Tensor):
+            stop_ids = {
+                getattr(self.tokenizer, "eos_token_id", None),
+                getattr(self.tokenizer, "eot_token_id", None),
+            }
+            suffixes = []
+            for row, prompt in zip(generated.tolist(), prompts):
+                start = prompt.numel()
+                suffix = row[start : start + self.config.max_new_tokens]
+                end = next(
+                    (i for i, token_id in enumerate(suffix) if token_id in stop_ids),
+                    len(suffix),
+                )
+                suffixes.append(suffix[:end])
+            answers = self.tokenizer.batch_decode(
+                suffixes, skip_special_tokens=False, clean_up_tokenization_spaces=False
             )
-            suffixes.append(suffix[:end])
-
-        answers = self.tokenizer.batch_decode(
-            suffixes, skip_special_tokens=False, clean_up_tokenization_spaces=False
-        )
+        else:
+            answers = generated
         eos = getattr(self.tokenizer, "eos_token", None)
         eot = getattr(self.tokenizer, "eot_token", None)
         outputs = []
@@ -353,10 +357,20 @@ class TSEEvalHarness(LM):
             ):
                 elapsed = time.perf_counter() - generation_start_time
                 examples_done = len(outputs)
-                generated_tokens = len(batch) * self.config.max_new_tokens
+                if self.config.ctca_commitment_mode == "union":
+                    generated_tokens = sum(
+                        len(self.tokenizer(text, add_special_tokens=False)["input_ids"])
+                        for text in generated
+                    )
+                else:
+                    generated_tokens = len(batch) * self.config.max_new_tokens
                 average_seconds = elapsed / max(examples_done, 1)
                 remaining = request_count - examples_done
                 eta_seconds = average_seconds * remaining
+                native_answer_tokens = sum(
+                    len(self.tokenizer(answer, add_special_tokens=False)["input_ids"])
+                    for answer in batch_outputs
+                )
                 self._progress_wandb_run.log(
                     {
                         "progress/examples_done": examples_done,
@@ -374,6 +388,9 @@ class TSEEvalHarness(LM):
                         "throughput/eta_minutes": eta_seconds / 60,
                         "outputs/mean_answer_length_chars": (
                             sum(map(len, batch_outputs)) / len(batch_outputs)
+                        ),
+                        "outputs/mean_answer_length_native_tokens": (
+                            native_answer_tokens / len(batch_outputs)
                         ),
                     },
                     step=batch_index,

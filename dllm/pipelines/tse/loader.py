@@ -13,6 +13,7 @@ from dllm.utils.models import get_model, get_tokenizer
 
 from .ctca.canvas import encode_with_offsets
 from .ctca_sampler import CTCATSESampler
+from .ctca_union_sampler import CTCAUnionSampler
 from .models import TSEConfig
 from .sampler import TSESampler
 
@@ -87,6 +88,7 @@ def load_tse_models(config: TSEConfig) -> TSEModels:
         tokenizer_a,
         tokenizer_b,
         ctca_enabled=config.ctca_enabled,
+        require_projection=config.ctca_commitment_mode == "projection",
     )
     return TSEModels(
         model_a=model_a,
@@ -105,7 +107,9 @@ def load_tse_baseline(config: TSEConfig) -> TSESampler:
     return TSESampler(model, None, tokenizer, config.model_a_device)
 
 
-def build_tse_sampler(config: TSEConfig, models: TSEModels) -> TSESampler | CTCATSESampler:
+def build_tse_sampler(
+    config: TSEConfig, models: TSEModels
+) -> TSESampler | CTCATSESampler | CTCAUnionSampler:
     """Build the sampler shared by evaluation and smoke tests."""
     if not config.ctca_enabled:
         return TSESampler(
@@ -114,6 +118,14 @@ def build_tse_sampler(config: TSEConfig, models: TSEModels) -> TSESampler | CTCA
             models.tokenizer,
             config.model_a_device,
             config.model_b_device,
+        )
+
+    if config.ctca_commitment_mode == "union":
+        return CTCAUnionSampler(
+            (models.model_a, models.model_b),
+            (models.tokenizer_a, models.tokenizer_b),
+            (config.model_a_device, config.model_b_device),
+            master_id=config.master_model,
         )
 
     master = config.master_model
@@ -143,10 +155,16 @@ def build_tse_sampler(config: TSEConfig, models: TSEModels) -> TSESampler | CTCA
 
 
 def _validate_config(config: TSEConfig) -> None:
+    if config.ctca_commitment_mode not in {"projection", "union"}:
+        raise ValueError("ctca_commitment_mode must be 'projection' or 'union'")
     if not config.ctca_enabled:
+        if config.ctca_commitment_mode == "union":
+            raise ValueError("Union commitment requires ctca_enabled=true")
         return
     if config.master_model not in {"a", "b"}:
         raise ValueError("master_model must be 'a' or 'b'")
+    if config.ctca_commitment_mode == "union":
+        return
     if config.ctca_anchor_temperature <= 0:
         raise ValueError("ctca_anchor_temperature must be positive")
     if config.ctca_projection_temperature <= 0:
@@ -234,6 +252,7 @@ def _validate_compatibility(
     tokenizer_b=None,
     *,
     ctca_enabled: bool = False,
+    require_projection: bool = True,
 ) -> None:
     if tokenizer_b is None:
         tokenizer_b = tokenizer_a
@@ -254,12 +273,12 @@ def _validate_compatibility(
         tokenizer_a,
         "A",
         require_mask=ctca_enabled,
-        require_ctca=ctca_enabled,
+        require_ctca=ctca_enabled and require_projection,
     )
     _validate_model(
         model_b,
         tokenizer_b,
         "B",
         require_mask=True,
-        require_ctca=ctca_enabled,
+        require_ctca=ctca_enabled and require_projection,
     )

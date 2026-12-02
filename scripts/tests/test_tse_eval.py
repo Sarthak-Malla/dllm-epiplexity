@@ -95,6 +95,16 @@ def test_plain_text_is_tokenized_by_both_models():
     assert harness.auxiliary_tokenizer.inputs == [("plain text", True)]
 
 
+def test_union_output_uses_exact_strings_and_existing_stop_sequences():
+    harness = make_harness()
+    harness.config.ctca_commitment_mode = "union"
+    harness.config.max_new_tokens = 1
+    harness.sampler = SimpleNamespace(sample=lambda *args, **kwargs: [" counter is STOP tail"])
+    requests = [Instance("generate_until", {}, ("question", {"until": [" STOP"]}), 0)]
+
+    assert harness.generate_until(requests) == [" counter is"]
+
+
 @pytest.mark.parametrize(
     ("generated", "eot_token_id", "until"),
     [

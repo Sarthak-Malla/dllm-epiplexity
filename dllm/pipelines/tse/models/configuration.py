@@ -32,6 +32,7 @@ class TSEConfig:
     weight_temperature: float = 1.0
     normalize_entropy: bool = True
     ctca_enabled: bool = False
+    ctca_commitment_mode: str = "projection"
     master_model: str = "a"
     ctca_cache_dir: str | None = ".cache/ctca"
     ctca_force_rebuild: bool = True
