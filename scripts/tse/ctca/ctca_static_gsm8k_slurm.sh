@@ -4,9 +4,9 @@
 #SBATCH --error=.logs/%x_%j.err
 #SBATCH --time=12:00:00
 #SBATCH --nodes=1
-#SBATCH --exclude=gpu-05,gpu-54,gpu-51
-#SBATCH -p cscc-gpu-p
-#SBATCH -q cscc-gpu-qos
+#SBATCH --partition=long
+#SBATCH --qos=gpu-12
+#SBATCH --exclude=gpu-37,gpu-62
 #SBATCH --gres=gpu:2
 #SBATCH --mem=128G
 #SBATCH --ntasks-per-node=1
@@ -129,7 +129,9 @@ echo "progress_wandb_entity=${progress_wandb_entity}"
 echo "progress_wandb_log_interval=${progress_wandb_log_interval}"
 echo "================================="
 
-srun nvidia-smi
+if ! timeout 15s nvidia-smi; then
+    printf 'GPU diagnostic failed on %s. Starting evaluation.\n' "${HOSTNAME}" >&2
+fi
 
 export PYTHONPATH=".:${PYTHONPATH:-}"
 export HF_ALLOW_CODE_EVAL=1
@@ -157,9 +159,22 @@ eval_args=(
     --model tse_llada
     --batch_size "${batch_size}"
     --apply_chat_template
-    --output_path "${RESULT_PATH}"
     --model_args "${MODEL_ARGS}"
 )
+if [[ -n "${task_include_path:-}" ]]; then
+    eval_args+=(--include_path "${task_include_path}")
+fi
+if [[ -n "${eval_gen_kwargs:-}" ]]; then
+    eval_args+=(--gen_kwargs "${eval_gen_kwargs}")
+fi
+if [[ "${confirm_run_unsafe_code:-false}" == "true" ]]; then
+    eval_args+=(--confirm_run_unsafe_code)
+fi
+if [[ "${log_samples:-false}" == "true" ]]; then
+    RESULT_PATH=".logs/${RUN_NAME}/results.json"
+    eval_args+=(--log_samples)
+fi
+eval_args+=(--output_path "${RESULT_PATH}")
 if [[ -n "${limit:-}" ]]; then
     eval_args+=(--limit "${limit}")
 fi

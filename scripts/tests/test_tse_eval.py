@@ -1,13 +1,16 @@
 """Run with python -m pytest /home/sarthak.malla/dllm-epiplexity/scripts/tests/test_tse_eval.py."""
 
+import json
 import pickle
 import sys
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 from lm_eval.api.instance import Instance
+from lm_eval import evaluator
 
 from dllm.pipelines.tse import eval as tse_eval
 from dllm.pipelines.tse.models import TSEConfig
@@ -152,6 +155,34 @@ def test_cli_ignores_lm_eval_request_and_response_caches(monkeypatch, tmp_path):
     assert calls[0].use_cache is None
     assert calls[0].cache_requests is None
     assert calls[0].tasks == "gsm8k_cot"
+
+
+@pytest.mark.parametrize("samples", [None, {"gsm8k_cot": [0, 27]}])
+def test_cli_registers_flexible_gsm8k_for_full_and_selected_runs(
+    monkeypatch, tmp_path, samples
+):
+    config_dir = Path(__file__).resolve().parents[2] / "scripts" / "tse" / "configs"
+    args = [
+        "eval.py", "--model", "tse_llada", "--tasks", "gsm8k_cot",
+        "--include_path", str(config_dir), "--log_samples",
+        "--output_path", str(tmp_path / "results.json"),
+    ]
+    if samples is not None:
+        args.extend(("--samples", json.dumps(samples)))
+    calls = []
+    monkeypatch.setattr(evaluator, "simple_evaluate", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(sys, "argv", args)
+
+    tse_eval.main()
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["tasks"] == ["gsm8k_cot"]
+    assert call["limit"] is None
+    assert call["samples"] == samples
+    config = call["task_manager"]._get_config("gsm8k_cot")
+    assert config["test_split"] == "test"
+    assert [entry["name"] for entry in config["filter_list"]] == ["flexible-extract"]
 
 
 def test_harness_rejects_programmatic_response_cache():
