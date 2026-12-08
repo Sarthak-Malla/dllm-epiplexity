@@ -14,3 +14,4 @@
 - When checking things in the GPU or the server machine, NEVER use CUDA_VISIBLE_DEVICES anywhere.
 - This is a login node, so NEVER run intensive commands here.
 - Never submit
+- sacct does not work
