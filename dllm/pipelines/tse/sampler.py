@@ -93,6 +93,7 @@ class TSESampler:
         weighting_mode: str = "static",
         weight_temperature: float = 1.0,
         normalize_entropy: bool = True,
+        begin_suppress_tokens: list[int] | None = None,
     ) -> torch.Tensor:
         """Generate with baseline or TSE selection on a shared canvas."""
         if not inputs:
@@ -221,7 +222,7 @@ class TSESampler:
                         allowed_tokens=allowed_tokens,
                     )
                     scores, predicted_tokens = baseline_candidates(
-                        probabilities, temperature, remasking
+                        probabilities, temperature, remasking, begin_suppress_tokens
                     )
 
                 in_block = block_mask[active_mask]

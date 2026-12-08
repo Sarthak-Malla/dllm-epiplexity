@@ -9,8 +9,22 @@ from dllm.pipelines.tse.divergence import (
     generalized_jensen_shannon_divergence,
     jensen_shannon_divergence,
 )
-from dllm.pipelines.tse.scoring import consensus_scores, fused_confidence
+from dllm.pipelines.tse.scoring import baseline_candidates, consensus_scores, fused_confidence
 from dllm.pipelines.tse.selection import commit_tokens, select_positions
+
+
+@pytest.mark.parametrize("use_fusion", [False, True])
+def test_begin_suppression_changes_commit_confidence_but_preserves_predictions(use_fusion):
+    probabilities = torch.tensor([[0.8, 0.1, 0.1], [0.2, 0.6, 0.2], [1.0, 0.0, 0.0]])
+    if use_fusion:
+        scores, tokens = fused_confidence(probabilities, begin_suppress_tokens=[0])
+    else:
+        scores, tokens = baseline_candidates(
+            probabilities, 0.0, "low_confidence", begin_suppress_tokens=[0]
+        )
+
+    assert tokens.tolist() == [0, 1, 0]
+    torch.testing.assert_close(scores, torch.tensor([0.0, 0.75, 0.0]))
 
 
 def test_identical_distributions_have_zero_jsd_and_full_agreement():

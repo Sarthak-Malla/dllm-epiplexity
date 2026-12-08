@@ -47,6 +47,9 @@ export TOKENIZERS_PARALLELISM=false
 RESULT_PATH=".logs/ctca_${task}_${experiment_name}_greedy_${baseline_slot}_${SLURM_JOB_ID}.json"
 RUN_NAME="baseline-${task}-${experiment_name}-${baseline_slot}-${SLURM_JOB_ID}"
 MODEL_ARGS="pretrained=${pretrained},dtype=${dtype},max_new_tokens=${max_new_tokens},steps=${steps},block_size=${block_size},temperature_a=${probability_temperature},temperature=${temperature:-0.0},remasking=${remasking:-low_confidence},stochastic_transfer=${stochastic_transfer:-false}"
+if [[ -n "${begin_suppress_tokens:-}" ]]; then
+    MODEL_ARGS+=",begin_suppress_tokens=${begin_suppress_tokens}"
+fi
 eval_args=(
     --model tse_llada
     --model_args "${MODEL_ARGS}"

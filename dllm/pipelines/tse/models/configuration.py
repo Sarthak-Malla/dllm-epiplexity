@@ -43,3 +43,4 @@ class TSEConfig:
     ctca_projection_top_k: int = 64
     ctca_num_anchors: int | str = "auto"
     ctca_min_anchors: int = 128
+    begin_suppress_tokens: list[int] | None = None

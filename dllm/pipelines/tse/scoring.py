@@ -10,8 +10,26 @@ from dllm.core.samplers.utils import add_gumbel_noise
 from .divergence import agreement_factor, jensen_shannon_divergence
 
 
+def _begin_suppressed_confidence(
+    probabilities: torch.Tensor,
+    scores: torch.Tensor,
+    tokens: torch.Tensor,
+    token_ids: list[int],
+) -> torch.Tensor:
+    """Match LLaDA's confidence-only suppression after token prediction."""
+    if min(token_ids) < 0 or max(token_ids) >= probabilities.shape[-1]:
+        raise ValueError("begin_suppress_tokens must be in the output vocabulary")
+    suppressed = torch.tensor(token_ids, device=probabilities.device)
+    remaining_mass = probabilities.index_fill(-1, suppressed, 0).sum(dim=-1)
+    normalizer = torch.where(remaining_mass > 0, remaining_mass, 1.0)
+    return (scores / normalizer).masked_fill(torch.isin(tokens, suppressed), 0)
+
+
 def baseline_candidates(
-    probabilities: torch.Tensor, temperature: float, remasking: str
+    probabilities: torch.Tensor,
+    temperature: float,
+    remasking: str,
+    begin_suppress_tokens: list[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Predict baseline tokens and score their positions for commitment."""
     if temperature == 0:
@@ -26,18 +44,28 @@ def baseline_candidates(
         scores = torch.rand_like(scores)
     elif remasking != "low_confidence":
         raise ValueError(f"Unsupported remasking strategy: {remasking}")
+    elif begin_suppress_tokens:
+        scores = _begin_suppressed_confidence(
+            probabilities, scores, tokens, begin_suppress_tokens
+        )
     return scores, tokens
 
 
 def fused_confidence(
     fused_probabilities: torch.Tensor,
+    begin_suppress_tokens: list[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return maximum probability and token ID for each active position."""
     if fused_probabilities.ndim < 1:
         raise ValueError("fused_probabilities must have a vocabulary dimension")
     if (fused_probabilities < 0).any() or not torch.isfinite(fused_probabilities).all():
         raise ValueError("fused probabilities must be finite and non-negative")
-    return torch.max(fused_probabilities.float(), dim=-1)
+    scores, tokens = torch.max(fused_probabilities.float(), dim=-1)
+    if begin_suppress_tokens:
+        scores = _begin_suppressed_confidence(
+            fused_probabilities, scores, tokens, begin_suppress_tokens
+        )
+    return scores, tokens
 
 
 def consensus_scores(

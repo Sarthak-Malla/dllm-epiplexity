@@ -372,6 +372,7 @@ class CTCATSESampler:
         trace_callback: Callable[[str, dict], None] | None = None,
         trace_sample_index: int | None = None,
         trace_distributions: bool = False,
+        begin_suppress_tokens: list[int] | None = None,
     ) -> torch.Tensor:
         """Generate on the master grid while projecting the auxiliary model."""
         if not inputs:
@@ -514,7 +515,9 @@ class CTCATSESampler:
                             fused = fuse_probabilities(
                                 master_probabilities, auxiliary_probabilities, weights_master
                             )
-                            scores, predicted_tokens = fused_confidence(fused)
+                            scores, predicted_tokens = fused_confidence(
+                                fused, begin_suppress_tokens
+                            )
                             if full_trace_callback is not None:
                                 consensus = distribution_consensus(
                                     scores,
@@ -530,7 +533,10 @@ class CTCATSESampler:
                                 else auxiliary_probabilities
                             )
                             scores, predicted_tokens = baseline_candidates(
-                                selected_probabilities, temperature, remasking
+                                selected_probabilities,
+                                temperature,
+                                remasking,
+                                begin_suppress_tokens,
                             )
 
                     if full_trace_callback is not None:
@@ -596,7 +602,7 @@ class CTCATSESampler:
                             "projected_auxiliary_probability": auxiliary_probabilities[
                                 rows, token_ids
                             ].tolist(),
-                            "fused_probability": scores[rows].tolist(),
+                            "fused_probability": fused[rows, token_ids].tolist(),
                             "master_weight": weights_master[rows].tolist(),
                         }
                         routes = ("exact_match", "lossless_multi_token", "relative_anchor")

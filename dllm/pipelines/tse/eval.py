@@ -19,6 +19,7 @@ from lm_eval.api.registry import register_model
 from lm_eval.models.utils import handle_stop_sequences
 from tqdm import tqdm
 
+from dllm.core.eval.mdlm import _parse_token_list
 from dllm.pipelines.tse.ctca.distribution_trace import DistributionTrace
 from dllm.pipelines.tse.loader import (
     build_tse_sampler,
@@ -106,11 +107,20 @@ class TSEEvalHarness(LM):
             ctca_projection_top_k=int(kwargs.get("ctca_projection_top_k", 64)),
             ctca_num_anchors=kwargs.get("ctca_num_anchors", "auto"),
             ctca_min_anchors=int(kwargs.get("ctca_min_anchors", 128)),
+            begin_suppress_tokens=_parse_token_list(kwargs.get("begin_suppress_tokens")),
         )
         self.selection_mode = kwargs.get(
             "selection_mode", "baseline" if single_model else "tse"
         )
         self.baseline_model = kwargs.get("baseline_model", "a" if single_model else "b")
+        if self.config.begin_suppress_tokens and not (
+            single_model
+            or (
+                self.config.ctca_enabled
+                and self.config.ctca_commitment_mode == "projection"
+            )
+        ):
+            raise ValueError("Begin suppression requires a single model or CTCA projection")
         if single_model and (
             self.config.ctca_enabled
             or self.selection_mode != "baseline"
@@ -230,6 +240,7 @@ class TSEEvalHarness(LM):
             "max_new_tokens": self.config.max_new_tokens,
             "steps": self.config.steps,
             "block_size": self.config.block_size,
+            "begin_suppress_tokens": self.config.begin_suppress_tokens,
             "ctca_enabled": self.config.ctca_enabled,
             "ctca_commitment_mode": self.config.ctca_commitment_mode,
             "ctca_anchor_temperature": self.config.ctca_anchor_temperature,
@@ -357,6 +368,8 @@ class TSEEvalHarness(LM):
             batch = requests[start : start + self.batch_size]
             contexts, generation_kwargs = zip(*[instance.args for instance in batch])
             prompts, sampler_inputs = self._encode_prompts(contexts)
+            if self.config.begin_suppress_tokens:
+                sampler_inputs["begin_suppress_tokens"] = self.config.begin_suppress_tokens
             trace_index = None
             trace_callback = self._write_ctca_trace
             if self._distribution_trace is not None:

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Submit from the repository root. The default array runs HumanEval and MATH-500.
-# Submit MBPP separately with --array=2 --time=60:00:00 for LLaDA-master
-# and --array=3 --time=54:00:00 for Dream-master.
+# Submit MBPP with --array=2 --time=1-12:00:00 for LLaDA-master
+# and --array=3 --time=1-10:00:00 for Dream-master.
 #SBATCH --job-name=tse-full-ctca-projection
 #SBATCH --output=/home/juan.guevara/naruto/dllm-epiplexity/.logs/%x_%A_%a.out
 #SBATCH --error=/home/juan.guevara/naruto/dllm-epiplexity/.logs/%x_%A_%a.err
