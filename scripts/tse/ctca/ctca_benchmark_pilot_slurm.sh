@@ -26,13 +26,15 @@ case "${mode}" in
         source /apps/local/conda_init.sh
         conda activate dllm
         export HF_ALLOW_CODE_EVAL=1
-        exec python - <<'PY'
+        exec python - "${REPO}/scripts/tse/configs" <<'PY'
 """Check task names and scorers with the pilot launcher's preflight mode."""
+
+import sys
 
 from lm_eval.tasks import TaskManager
 
-manager = TaskManager()
-for name in ("humaneval_instruct", "mbpp_instruct", "hendrycks_math500"):
+manager = TaskManager(include_path=sys.argv[1])
+for name in ("humaneval_instruct", "mbpp_instruct", "hendrycks_math500_answer_extracted"):
     config = manager._get_config(name)
     if config["output_type"] != "generate_until" or config["test_split"] != "test":
         raise ValueError(f"Unexpected evaluation setup for {name}")

@@ -355,6 +355,29 @@ bash examples/fastdllm/dream/eval.sh --model_name_or_path "Dream-org/Dream-v0-Ba
 ```
 
 
+### CTCA MATH500 scoring
+
+The CTCA pilot and full benchmark launchers use `hendrycks_math500_answer_extracted` for both standalone models and ensembles. Look for `exact_match,final_answer` in new results. The task inherits the existing MATH500 dataset, prompt, and stop sequences. It extracts boxed or explicitly marked final answers before normalized exact match. For example, `Final answer: 9 Iterate` is scored as `9`. The older `hendrycks_math500` task reported `exact_match,create_test` and passed the entire phrase to the string comparison. [Local task configuration](/home/juan.guevara/naruto/dllm-epiplexity/scripts/tse/configs/hendrycks_math500_answer_extracted.yaml) · [Related upstream issue](https://github.com/EleutherAI/lm-evaluation-harness/issues/3643)
+
+For a direct lm-eval invocation, pass `--tasks hendrycks_math500_answer_extracted` and `--include_path /home/juan.guevara/naruto/dllm-epiplexity/scripts/tse/configs`.
+
+For comparisons with historical runs, use the corrected column below or rescore the saved sample files with the same extractor. The rows are from the same 500 completions per run.
+
+| Run (Slurm ID) | Legacy exact match | Corrected exact match | Math-Verify 0.9.0 |
+|---|---:|---:|---:|
+| LLaDA standalone (448925) | 15.4% | 16.0% | 19.8% |
+| Dream standalone (448829) | 19.2% | 20.8% | 22.8% |
+| LLaDA-master projection (452344) | 24.0% | 25.0% | 32.4% |
+| Dream-master projection (451490) | 14.6% | 18.8% | 25.2% |
+
+In the `dllm` environment, rescore those runs from their saved lm-eval JSONL files. `--show-changes` prints per-problem grading changes. With Math-Verify 0.9.0 installed, add `--math-verify` for a separate symbolic cross-check. Math-Verify uses its own extraction and equivalence rules. [Rescoring script](/home/juan.guevara/naruto/dllm-epiplexity/scripts/tse/configs/math500_answer_extraction.py) · [Math-Verify](https://github.com/huggingface/Math-Verify)
+
+```bash
+python /home/juan.guevara/naruto/dllm-epiplexity/scripts/tse/configs/math500_answer_extraction.py \
+    --show-changes \
+    /home/juan.guevara/naruto/dllm-epiplexity/.logs/*-{448925,448829,452344,451490}/samples_hendrycks_math500_*.jsonl
+```
+
 ## Citation
 ```
 @misc{zhou2026dllm,
