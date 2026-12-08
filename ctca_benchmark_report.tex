@@ -1,0 +1,230 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{booktabs}
+\usepackage[table]{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{bestscoreblue}{HTML}{CFE3FF}
+\definecolor{secondscorered}{HTML}{FFD6D6}
+\newcommand{\bestscore}[1]{\cellcolor{bestscoreblue}\textbf{#1}}
+\newcommand{\secondscore}[1]{\cellcolor{secondscorered}#1}
+
+\begin{document}
+
+\section{Evaluation settings and results}
+
+To understand the current metrics, we first specify the hyperparameters used in
+our evaluations and compare them with the original dLLM evaluation recipes and
+their reported scores. We evaluate LLaDA-8B-Instruct and Dream-v0-Instruct-7B as
+standalone models and as CTCA ensembles, with either model serving as master.
+Within each benchmark, the local runs share the generation budget, few-shot
+count, and batch size. The upstream scores provide reference points under
+model-specific evaluation recipes.
+
+\subsection{Upstream dLLM recipes}
+
+Table~\ref{tab:dllm-recipes} pairs the upstream launcher settings with the
+\emph{Reproduced} scores from the dLLM repository. The corresponding scores
+from the original model papers are listed separately. Both upstream launchers
+apply chat templates and use a default batch size of one for these tasks.
+LLaDA uses greedy decoding with low-confidence remasking and guidance scale
+zero. Its GSM8K and Minerva Math recipes set
+\texttt{begin\_suppress\_tokens} to IDs 126081 and 126348. Its HumanEval
+recipe sets \texttt{suppress\_tokens} to ID 126081.
+Dream uses BF16 and entropy-based decoding with temperature \(0.1\),
+\texttt{top\_p=0.9}, and \texttt{add\_bos\_token=False}. It denoises the full
+generation span.
+\cite{dllm-llada,dllm-dream,llada-paper,dream-paper}
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{Upstream dLLM evaluation recipes and reported scores.
+    The generation budget is specified as maximum new tokens, diffusion steps,
+    and block size. Dash entries in the block position denote Dream's
+    full-span sampler. Both score columns are percentages. The settings
+    describe the dLLM reproduction recipes.}
+  \label{tab:dllm-recipes}
+  \begin{tabular}{@{}llccccc@{}}
+    \toprule
+    Benchmark & Model & Tokens / steps / block & Shots & Batch
+      & dLLM & Model paper \\
+    \midrule
+    GSM8K & LLaDA & \(512/512/512\) & 5 & 1 & 74.7 & 69.4 \\
+          & Dream & \(256/256\)/--  & 0 & 1 & 82.0 & 81.0 \\
+    HumanEval & LLaDA & \(512/512/512\) & 0 & 1 & 47.0 & 49.4 \\
+              & Dream & \(768/768\)/--  & 0 & 1 & 57.9 & 55.5 \\
+    \addlinespace
+    Math reference & LLaDA & \(512/512/512\) & 4 & 1 & 31.9 & 31.9 \\
+                   & Dream & \(512/512\)/--  & 0 & 1 & 48.6 & 39.2 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The HumanEval launchers use \texttt{humaneval\_instruct\_llada} and
+\texttt{humaneval\_instruct\_dream}, while the local runs use the shared
+\texttt{humaneval\_instruct} task. The original LLaDA paper reports its
+69.4 GSM8K score with four shots, and the dLLM launcher uses five.
+The upstream math recipes use \texttt{minerva\_math}. The original papers
+report their own MATH evaluations.
+Table~\ref{tab:local-results} therefore leaves the upstream MATH500 cells
+empty. The upstream recipes and reproduced scores are drawn from published
+launchers and README tables. Run-level verification below applies to the
+local experiments.
+
+\subsection{Verified local settings and results}
+
+On GSM8K, the local protocol retains LLaDA's five-shot count and Dream's
+256-token budget, and uses 64 diffusion steps with 16-token blocks for all
+arms. On HumanEval, the local protocol retains the zero-shot setup and
+Dream's 768-token budget, with 384 diffusion steps in a single block.
+On MATH500, all arms use a zero-shot 512-token budget and 256 steps in a
+single block. The 512-token budget also appears in both upstream Minerva
+Math recipes.
+
+All local runs use BF16, model-native chat formatting, temperature zero,
+low-confidence remasking, and deterministic token transfer. Both CTCA
+variants use equal model weights (\(\alpha=0.5\)). The projection variant
+uses sparse vocabulary projection with a top-\(k\) of 64, anchor temperature
+\(0.01\), and projection temperature \(0.05\).
+The local batch sizes are 16 for GSM8K and four for HumanEval and MATH500.
+
+\paragraph{Run verification.}
+We checked the model arguments, few-shot counts, batch sizes, and effective
+sample counts in the saved \texttt{lm-eval} result files for all 14 completed
+runs. We checked the chat formatting in the saved prompts and cross-checked
+the reported metrics against the sample records. Table~\ref{tab:run-ids}
+identifies the runs. For MATH500, the corrected extractor and Math-Verify
+0.9.0 both score the same saved completions. The original grader counted
+77, 96, 120, and 73 correct in the order of the four standalone and projection
+rows in Table~\ref{tab:local-results}. Extraction followed by normalized
+exact match gives 80, 104, 125, and 94 correct. Math-Verify gives 99, 114,
+162, and 126 correct. \cite{math500-rescore,math-verify}
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{Local and upstream results in percent. Settings rows give
+    maximum new tokens / diffusion steps / block size, followed by few-shot
+    count and batch size. Dream's upstream sampler uses the full generation
+    span. GSM8K uses flexible-extract exact match locally, and
+    HumanEval uses pass@1. Blue marks the highest local score per column,
+    and red marks the second-highest.
+    Dash entries indicate unavailable scores.}
+  \label{tab:local-results}
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    & GSM8K & HumanEval & \multicolumn{2}{c}{MATH500 (\(n=500\))} \\
+    \cmidrule(l){4-5}
+    Evaluation arm & \(n=1{,}319\) & \(n=164\)
+      & Corrected EM & Math-Verify \\
+    \midrule
+    \shortstack[l]{Local settings\\[-1pt]\footnotesize shots, batch}
+      & \shortstack{\(256/64/16\)\\[-1pt]\footnotesize 5, 16}
+      & \shortstack{\(768/384/768\)\\[-1pt]\footnotesize 0, 4}
+      & \multicolumn{2}{c}{\shortstack{\(512/256/512\)\\[-1pt]\footnotesize 0, 4}} \\
+    \midrule
+    LLaDA standalone        & \bestscore{67.70} & 18.29 & 16.0 & 19.8 \\
+    Dream standalone        & 62.70 & 26.83 & \secondscore{20.8} & 22.8 \\
+    CTCA projection (LLaDA) & 63.15 & \bestscore{35.98} & \bestscore{25.0} & \bestscore{32.4} \\
+    CTCA projection (Dream) & \secondscore{66.11} & \secondscore{31.71} & 18.8 & \secondscore{25.2} \\
+    CTCA union (LLaDA)      & 61.87 & Timeout & -- & -- \\
+    CTCA union (Dream)      & 61.87 & Timeout & -- & -- \\
+    \midrule
+    Upstream dLLM LLaDA    & 74.7 & 47.0 & -- & -- \\
+    \shortstack[l]{LLaDA settings\\[-1pt]\footnotesize shots, batch}
+      & \shortstack{\(512/512/512\)\\[-1pt]\footnotesize 5, 1}
+      & \shortstack{\(512/512/512\)\\[-1pt]\footnotesize 0, 1}
+      & \multicolumn{2}{c}{--} \\
+    \addlinespace
+    Upstream dLLM Dream    & 82.0 & 57.9 & -- & -- \\
+    \shortstack[l]{Dream settings\\[-1pt]\footnotesize shots, batch}
+      & \shortstack{\(256/256\)/--\\[-1pt]\footnotesize 0, 1}
+      & \shortstack{\(768/768\)/--\\[-1pt]\footnotesize 0, 1}
+      & \multicolumn{2}{c}{--} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Against the strongest local standalone, the best CTCA projection score is
+1.59 percentage points lower on GSM8K and 9.15 points higher on HumanEval.
+On MATH500, LLaDA-master projection leads the strongest standalone by
+4.2 points with corrected exact match and 9.6 points with Math-Verify.
+The Dream-master projection result depends on the scorer. Its MATH500
+score is 2.0 points lower than Dream standalone with corrected exact match
+and 2.4 points higher with Math-Verify.
+
+\subsection{Why CTCA may underperform on GSM8K}
+\label{sec:gsm8k-schedule}
+
+The decoding schedule is a potential confound when comparing CTCA gains
+across benchmarks. GSM8K uses 16 blocks of 16 tokens, with four denoising
+steps per block and an average of four token commitments per step.
+HumanEval and MATH500 each use a single block, with an average of two
+commitments per step (Table~\ref{tab:local-results}). Within each task, the
+standalones and CTCA share the same schedule. The question is whether CTCA
+responds differently to the schedule than the standalone models do.
+
+CTCA projection uses the fused token distribution to rank masked positions
+in the active block and choose the token to commit at each selected
+position. Once committed, a token stays fixed and becomes part of the
+context for later blocks. A wrong quantity committed early can therefore
+propagate through later arithmetic. For example, both standalones correctly
+used the 100 miles given in GSM8K problem 64 (zero-based document ID) and
+returned 300 miles. Dream-master projection used 1,000 miles and returned
+3,000 miles. Across all 1,319 problems, this variant fixed 189 questions
+that standalone LLaDA missed and broke 210 that LLaDA answered correctly.
+
+The saved completions show that incorrect quantities can carry through to
+the final answer. They leave open whether the shorter blocks, fewer
+denoising steps per token, or the fixed 50/50 fusion weights explain the
+GSM8K gap.
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{Slurm job identifiers for the local runs. The HumanEval union
+    entries identify the array slots that timed out after four and five of
+    41 batches for LLaDA and Dream, respectively.}
+  \label{tab:run-ids}
+  \begin{tabular}{@{}lccc@{}}
+    \toprule
+    Evaluation arm & GSM8K & HumanEval & MATH500 \\
+    \midrule
+    LLaDA standalone        & 437570 & 448908 & 448925 \\
+    Dream standalone        & 437571 & 448915 & 448829 \\
+    CTCA projection (LLaDA) & 446637 & 451585 & 452344 \\
+    CTCA projection (Dream) & 446636 & 451680 & 451490 \\
+    CTCA union (LLaDA)      & 460780 & \texttt{458912\_0} & -- \\
+    CTCA union (Dream)      & 458911 & \texttt{458912\_1} & -- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{thebibliography}{9}
+\bibitem{dllm-llada}
+dLLM. LLaDA evaluation.
+\href{https://github.com/ZHZisZZ/dllm/blob/main/examples/llada/eval.sh#L54-L63}{Launcher}
+and \href{https://github.com/ZHZisZZ/dllm/blob/main/examples/llada/README.md#evaluation-results}{reported results}.
+
+\bibitem{dllm-dream}
+dLLM. Dream evaluation.
+\href{https://github.com/ZHZisZZ/dllm/blob/main/examples/dream/eval.sh#L45-L57}{Launcher}
+and \href{https://github.com/ZHZisZZ/dllm/blob/main/examples/dream/README.md#evaluation-results}{reported results}.
+
+\bibitem{llada-paper}
+Shen Nie et al. \emph{Large Language Diffusion Models}.
+\href{https://arxiv.org/abs/2502.09992}{arXiv:2502.09992}, 2025.
+
+\bibitem{dream-paper}
+Jiacheng Ye et al. \emph{Dream 7B: Diffusion Large Language Models}.
+\href{https://arxiv.org/abs/2508.15487}{arXiv:2508.15487}, 2025.
+
+\bibitem{math500-rescore}
+CTCA experiments. \href{https://wandb.ai/sarthak-malla-mbzuai/dllm-ensemble/runs/math500rescore20261208}{MATH500 rescoring results}.
+
+\bibitem{math-verify}
+Hugging Face. \href{https://github.com/huggingface/Math-Verify}{Math-Verify}.
+\end{thebibliography}
+
+\end{document}
