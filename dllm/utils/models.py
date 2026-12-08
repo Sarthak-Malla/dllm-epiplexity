@@ -20,7 +20,7 @@ def get_model(
     Args:
         model_args: Dataclass or namespace containing model parameters, or None to use **kwargs.
         config: Optional transformers.PretrainedConfig to use instead of loading from the checkpoint.
-        **kwargs: Override or supply params when model_args is None (e.g. model_name_or_path, dtype).
+        **kwargs: Override model arguments, checkpoint revision, or device_map.
 
     Returns:
         transformers.PreTrainedModel
@@ -38,12 +38,13 @@ def get_model(
     )
 
     # Device map: skip when ZeRO-3
-    device_map = (
-        {"": accelerate.PartialState().local_process_index}
-        if not transformers.modeling_utils.is_deepspeed_zero3_enabled()
+    device_map = kwargs.get("device_map")
+    if (
+        "device_map" not in kwargs
+        and not transformers.modeling_utils.is_deepspeed_zero3_enabled()
         and torch.cuda.is_available()
-        else None
-    )
+    ):
+        device_map = {"": accelerate.PartialState().local_process_index}
 
     quant_config = None
     if load_in_4bit and transformers.utils.is_bitsandbytes_available():
@@ -61,6 +62,8 @@ def get_model(
         "attn_implementation": attn_implementation,
         "config": config,
     }
+    if kwargs.get("revision") is not None:
+        params["revision"] = kwargs["revision"]
 
     try:
         model = transformers.AutoModelForMaskedLM.from_pretrained(
@@ -115,10 +118,14 @@ def get_tokenizer(
         "model_name_or_path", getattr(model_args, "model_name_or_path", None)
     )
 
+    revision_args = (
+        {"revision": kwargs["revision"]} if kwargs.get("revision") is not None else {}
+    )
     # ---------------- Tokenizer loading ----------------
     tokenizer = transformers.AutoTokenizer.from_pretrained(
         model_name_or_path,
         padding_side="right",
+        **revision_args,
     )
 
     assert tokenizer.eos_token is not None or tokenizer.pad_token is not None
@@ -131,7 +138,9 @@ def get_tokenizer(
         tokenizer.bos_token = tokenizer.pad_token
 
     # If model is not provided, return as-is
-    model_cfg = transformers.AutoConfig.from_pretrained(model_name_or_path)
+    model_cfg = transformers.AutoConfig.from_pretrained(
+        model_name_or_path, **revision_args
+    )
     model_cls = transformers.AutoModel._model_mapping[type(model_cfg)]
 
     # ---------------- Model-specific customization ----------------
