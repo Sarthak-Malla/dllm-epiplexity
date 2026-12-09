@@ -2,9 +2,12 @@
 
 import argparse
 import json
+import os
 import statistics
+import sys
 from collections import defaultdict
 from dataclasses import asdict, replace
+from datetime import timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import perf_counter
@@ -18,6 +21,28 @@ from .gsm8k import PROMPT, TASK_NAME, make_task
 from .sampler import TIESampler, TIESamplerConfig
 
 PAPER_ACCURACY = {"llada": 78.77, "dream": 78.39, "post": 80.29, "tie": 83.47}
+
+
+def _check_cuda_devices(devices):
+    requested = [
+        device for device in dict.fromkeys(devices) if torch.device(device).type == "cuda"
+    ]
+    if not requested:
+        return
+    visibility = " ".join(
+        f"{name}={os.environ.get(name, '<unset>')}"
+        for name in ("SLURMD_NODENAME", "SLURM_JOB_GPUS", "SLURM_STEP_GPUS")
+    )
+    print(f"CUDA placement for {', '.join(requested)}: {visibility}", flush=True)
+    for device in requested:
+        try:
+            properties = torch.cuda.get_device_properties(device)
+        except (RuntimeError, AssertionError, torch.cuda.DeferredCudaCallError) as error:
+            detail = str(error).split("\n", 1)[0]
+            raise ValueError(
+                f"Cannot initialize requested device {device}. {detail}"
+            ) from error
+        print(f"{device}: {properties.name}", flush=True)
 
 
 class TIEEvalHarness(LM):
@@ -34,7 +59,10 @@ class TIEEvalHarness(LM):
 
     def generate_until(self, requests):
         answers = []
-        for request in requests:
+        total = len(requests)
+        print(f"Generating answers for {total} questions", file=sys.stderr, flush=True)
+        generation_start = perf_counter()
+        for completed, request in enumerate(requests, start=1):
             prompt, options = request.args
             start = perf_counter()
             result = self.sampler.generate(prompt)
@@ -46,6 +74,14 @@ class TIEEvalHarness(LM):
             )
             answers.append(answer[:end])
             self.traces[request.doc_id] = {**asdict(result), "wall_seconds": elapsed}
+            mean_seconds = (perf_counter() - generation_start) / completed
+            remaining = timedelta(seconds=round(mean_seconds * (total - completed)))
+            print(
+                f"Generated {completed}/{total} questions | last {elapsed:.1f}s | "
+                f"mean {mean_seconds:.1f}s/question | ETA {remaining}",
+                file=sys.stderr,
+                flush=True,
+            )
         return answers
 
 
@@ -253,6 +289,11 @@ def main():
         )
     except ValueError as error:
         parser.error(str(error))
+    if args.mode != "report":
+        try:
+            _check_cuda_devices(args.devices)
+        except (RuntimeError, ValueError) as error:
+            parser.error(str(error))
     revisions = {"llada": args.llada_revision, "dream": args.dream_revision}
     if args.mode == "report":
         if not args.inputs:

@@ -2,14 +2,14 @@
 #SBATCH --job-name=tie-gsm8k
 #SBATCH --output=.logs/%x_%j.out
 #SBATCH --error=.logs/%x_%j.err
-#SBATCH --time=00:30:00
+#SBATCH --time=06:00:00
 #SBATCH --nodes=1
-#SBATCH --exclude=gpu-05,gpu-54,gpu-51
+#SBATCH --exclude=gpu-03,gpu-06,gpu-52
 #SBATCH -p cscc-gpu-p
 #SBATCH -q cscc-gpu-qos
 #SBATCH --gres=gpu:2
 #SBATCH --mem=64G
-#SBATCH --ntasks-per-node=1
+#SBATCH --ntasks=1
 #SBATCH --cpus-per-task=64
 
 set -eo pipefail
@@ -37,10 +37,19 @@ set -u
 
 export PYTHONPATH="$PWD/lm-evaluation-harness:$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export TOKENIZERS_PARALLELISM=false
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 result_path="$PWD/.logs/tie_gsm8k_${SLURM_JOB_ID}.json"
 
-srun --ntasks=1 --gres=gpu:2 python -m dllm.pipelines.tie.eval \
+# Report GPU status inside the same Slurm step as the evaluator.
+srun --ntasks=1 --gpus-per-task=2 --gpu-bind=none \
+    bash -c '
+        printf "GPU status on %s (job GPUs %s, step GPUs %s)\n" \
+            "${SLURMD_NODENAME:-unknown}" "${SLURM_JOB_GPUS:-unset}" "${SLURM_STEP_GPUS:-unset}"
+        nvidia-smi || printf "nvidia-smi failed (exit %s)\n" "$?" >&2
+        exec "$@"
+    ' bash \
+    python -m dllm.pipelines.tie.eval \
     --max-new-tokens "$max_new_tokens" \
     --block-size "$block_size" \
     --tokens-per-step "$tokens_per_step" \

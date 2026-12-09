@@ -189,3 +189,61 @@ def test_eval_cli_passes_decoding_hyperparameters_to_sampler(monkeypatch, tmp_pa
     tie_eval.main()
     logged = json.loads(output.read_text())["sampler"]
     assert (logged["generation_length"], logged["block_size"], logged["tokens_per_step"]) == (96, 8, 1)
+
+
+@pytest.mark.parametrize("second_gpu_available", [True, False])
+def test_cuda_preflight_checks_requested_devices(
+    monkeypatch, capsys, second_gpu_available
+):
+    from types import SimpleNamespace
+
+    from dllm.pipelines.tie import eval as tie_eval
+
+    requested = []
+
+    def device_properties(device):
+        requested.append(device)
+        if device == "cuda:1" and not second_gpu_available:
+            raise RuntimeError("invalid device ordinal")
+        return SimpleNamespace(name=f"GPU for {device}")
+
+    monkeypatch.setenv("SLURM_JOB_GPUS", "2,3")
+    monkeypatch.setenv("SLURM_STEP_GPUS", "2,3" if second_gpu_available else "2")
+    monkeypatch.setattr(tie_eval.torch.cuda, "get_device_properties", device_properties)
+    if second_gpu_available:
+        tie_eval._check_cuda_devices(["cuda:0", "cuda:1", "cuda:0"])
+    else:
+        with pytest.raises(ValueError, match="cuda:1.*invalid device ordinal"):
+            tie_eval._check_cuda_devices(["cuda:0", "cuda:1"])
+    assert requested == ["cuda:0", "cuda:1"]
+    assert "SLURM_JOB_GPUS=2,3" in capsys.readouterr().out
+
+
+def test_eval_exits_before_loading_models_when_cuda_check_fails(
+    monkeypatch, tmp_path, capsys
+):
+    import sys
+
+    from dllm.pipelines.tie import eval as tie_eval
+
+    def unavailable(device):
+        raise tie_eval.torch.cuda.DeferredCudaCallError("invalid device ordinal")
+
+    def unexpected_load(*args, **kwargs):
+        pytest.fail("Checkpoint loading must follow the CUDA preflight")
+
+    monkeypatch.setattr(tie_eval.torch.cuda, "get_device_properties", unavailable)
+    monkeypatch.setattr(tie_eval, "load_adapter", unexpected_load)
+    monkeypatch.setattr(tie_eval, "make_task", unexpected_load)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "tie.eval", "--mode", "tie", "--devices", "cuda:0", "cuda:1",
+            "--output", str(tmp_path / "unused.json"),
+        ],
+    )
+    with pytest.raises(SystemExit) as result:
+        tie_eval.main()
+    assert result.value.code == 2
+    assert "Cannot initialize requested device cuda:0" in capsys.readouterr().err
