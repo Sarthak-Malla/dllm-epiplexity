@@ -1,0 +1,169 @@
+"""Evaluate same-checkpoint TSE with python -m dllm.pipelines.tse.eval --help."""
+
+import hashlib
+import json
+import socket
+import time
+from dataclasses import asdict
+
+import torch
+from lm_eval.__main__ import cli_evaluate
+from lm_eval.api.registry import register_model
+from lm_eval.models.utils import handle_stop_sequences
+from tqdm import tqdm
+
+from dllm.core.eval.base import BaseEvalHarness
+from dllm.core.eval.mdlm import _parse_token_list
+from dllm.pipelines.llada.eval import LLaDAEvalConfig
+from dllm.pipelines.tse.sampler import TSESampler, TSESamplerConfig
+from dllm.pipelines.tse.study import StudyLog, verify_saved_results
+
+
+class _PairedPrompt(str):
+    """Carry the second rendered prompt through lm-eval's request construction."""
+
+    def __new__(cls, primary: str, auxiliary: str | None = None):
+        prompt = super().__new__(cls, primary)
+        prompt.auxiliary = auxiliary
+        return prompt
+
+
+@register_model("llada_tse")
+class LLaDATSEEvalHarness(BaseEvalHarness):
+    def __init__(
+        self, instruction_a: str = "", instruction_b: str = "",
+        study_manifest: str = "", study_arm: str = "", study_output: str = "",
+        **kwargs,
+    ):
+        self.instruction_a = instruction_a
+        self.instruction_b = instruction_b
+        kwargs["suppress_tokens"] = tuple(
+            _parse_token_list(kwargs.get("suppress_tokens"))
+        )
+        for flag in ("temperature", "cfg_scale", "begin_suppress_tokens"):
+            if kwargs.get(flag):
+                raise ValueError(f"{flag} is unsupported by the greedy TSE pilot")
+        if study_manifest:
+            print(f"Checking CUDA on {socket.gethostname()}", flush=True)
+            try:
+                torch.cuda.init()
+            except RuntimeError as error:
+                raise RuntimeError(
+                    f"CUDA failed to initialize on {socket.gethostname()} before loading LLaDA"
+                ) from error
+            print("CUDA ready. Loading LLaDA.", flush=True)
+        super().__init__(
+            eval_config=LLaDAEvalConfig(batch_size=1),
+            sampler_config=TSESamplerConfig(),
+            sampler_cls=TSESampler,
+            **kwargs,
+        )
+        self.context_limit = int(kwargs.get("max_length", LLaDAEvalConfig.max_length))
+        self.study = None
+        if study_manifest:
+            if self.batch_size != 1 or self.world_size != 1:
+                raise ValueError("The GSM8K study runs one example on one GPU per arm")
+            print("LLaDA loaded. Preparing GSM8K.", flush=True)
+            self.study = StudyLog(study_manifest, study_arm, study_output)
+
+    @property
+    def tokenizer_name(self):
+        settings = json.dumps(
+            [self.instruction_a, self.instruction_b, asdict(self.sampler_config)],
+            sort_keys=True,
+        )
+        suffix = hashlib.sha256(settings.encode()).hexdigest()[:16]
+        return f"{super().tokenizer_name}__tse_{suffix}"
+
+    def apply_chat_template(self, chat_history, add_generation_prompt=True):
+        last_user = next(
+            index
+            for index in reversed(range(len(chat_history)))
+            if chat_history[index]["role"] == "user"
+        )
+
+        render_chat = super().apply_chat_template
+
+        def render(instruction):
+            history = list(chat_history)
+            message = history[last_user]
+            if instruction:
+                history[last_user] = {
+                    **message,
+                    "content": f"{instruction}\n\n{message['content']}",
+                }
+            return render_chat(
+                history, add_generation_prompt=add_generation_prompt
+            )
+
+        return _PairedPrompt(render(self.instruction_a), render(self.instruction_b))
+
+    @torch.no_grad()
+    def generate_until(self, requests):
+        outputs = []
+        for start in tqdm(range(0, len(requests), self.batch_size), desc="TSE generation"):
+            batch = requests[start : start + self.batch_size]
+            contexts, generation_args = zip(*(request.args for request in batch))
+            if (self.instruction_a or self.instruction_b) and any(
+                not isinstance(context, _PairedPrompt) or context.auxiliary is None
+                for context in contexts
+            ):
+                raise ValueError("paired instructions require --apply_chat_template")
+
+            primary = [self.tokenizer(str(context))["input_ids"] for context in contexts]
+            auxiliary = [
+                self.tokenizer(getattr(context, "auxiliary", None) or str(context))[
+                    "input_ids"
+                ]
+                for context in contexts
+            ]
+            if any(
+                len(prompt) + self.sampler_config.max_new_tokens > self.context_limit
+                for prompt in primary + auxiliary
+            ):
+                raise ValueError("prompt plus continuation exceeds max_length")
+
+            trace = []
+            sample_args = {}
+            started = time.monotonic()
+            if self.study is not None and self.study.arm == "prompt_a":
+                doc_id = self.study.ids[batch[0].doc_id]
+                sample_args = {
+                    "trace_step": trace.append,
+                    "trace_details": doc_id in self.study.diagnostic_ids,
+                }
+            continuation = self.sampler.sample(
+                primary, self.sampler_config, auxiliary_inputs=auxiliary, **sample_args
+            )
+            if self.sampler_config.return_dict:
+                continuation = continuation.sequences
+            stop_ids = {
+                self.tokenizer.eos_token_id,
+                getattr(self.tokenizer, "eot_token_id", None),
+            }
+            for tokens, args, request in zip(continuation.tolist(), generation_args, batch):
+                stop = next(
+                    (i for i, token in enumerate(tokens) if token in stop_ids),
+                    len(tokens),
+                )
+                answer = self.tokenizer.decode(tokens[:stop], skip_special_tokens=True)
+                stops = handle_stop_sequences(
+                    args.get("until"), None
+                )
+                end = min(
+                    (index for stop in stops if stop and (index := answer.find(stop)) >= 0),
+                    default=len(answer),
+                )
+                response = answer[:end]
+                if self.study is not None:
+                    self.study.record(request, response, time.monotonic() - started, trace)
+                outputs.append(response)
+        return outputs
+
+
+if __name__ == "__main__":
+    import os
+
+    cli_evaluate()
+    if study_output := os.environ.get("TSE_STUDY_OUTPUT"):
+        print(f"Verified {verify_saved_results(study_output)} streamed GSM8K results.")
