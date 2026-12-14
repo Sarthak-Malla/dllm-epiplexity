@@ -1,6 +1,6 @@
-# Same-checkpoint TSE on GSM8K
+# TSE on GSM8K
 
-Each decoding step evaluates one LLaDA checkpoint under two prompts with an
+The same-checkpoint study evaluates one LLaDA checkpoint under two prompts with an
 identical generated continuation and mask pattern. TSE experiments use
 non-blockwise MDLM. The block size equals the full continuation length. At
 each step, the MDLM schedule sets how many tokens to commit, and the sampler
@@ -62,8 +62,8 @@ Slurm tasks are available, `sbatch --array=0-8` runs each arm separately.
 | 8 | `temperature_fusion` | Native chat prompt at temperatures 1.0 and 0.7 |
 
 The prompt arms prepend their instructions to the final user turn. The four
-controls use the unmodified chat prompt. Identical prompt views share a single
-forward pass per step.
+controls use the unmodified chat prompt. Fusion evaluates both active views
+separately at each step, including when the prompts and checkpoint match.
 
 Print any arm's command from the login node using
 `bash "$PWD/scripts/tse/gsm8k_slurm.sh" --dry-run full_fusion 20`.
@@ -166,3 +166,117 @@ scoring verification from each arm.
   commits outside the top-32 union. Flexible exact match is the main grade,
   with strict exact match available as a secondary check. The final full-run
   summary also gives per-bin and overall comparisons on the non-pilot questions.
+
+## Cross-checkpoint comparison
+
+Use the verified full-canvas LLaDA-8B-Instruct run as the A baseline.
+The new arms run LLaDA-1.5 alone and fuse the two checkpoints with the same
+prompt, `Solve step by step.` Fusion places A and B on separate GPUs in one
+process and averages their softmax probabilities on A's GPU. Standalone B uses one GPU and the
+LLaDA-1.5 checkpoint at revision `84346fd91ba60252d260022201ad6fc5a3468fb2`.
+
+Prepare and submit the two-question smoke study first. Use the same environment
+setup as the full-canvas comparison above, and cache the pinned LLaDA-1.5
+weights before preparing either study.
+
+```bash
+cd /home/juan.guevara/naruto/tse-ensemble-building-through-experiements
+baseline=/home/juan.guevara/naruto/tse-ensemble-building-through-experiements/.logs/tse-study/main-full-gsm8k
+observer=/home/juan.guevara/naruto/tse-ensemble-building-through-experiements/scripts/tse/gsm8k_study.py
+launcher=/home/juan.guevara/naruto/tse-ensemble-building-through-experiements/scripts/tse/gsm8k_slurm.sh
+smoke=/home/juan.guevara/naruto/tse-ensemble-building-through-experiements/.logs/tse-study/cross-checkpoint-smoke
+study=/home/juan.guevara/naruto/tse-ensemble-building-through-experiements/.logs/tse-study/cross-checkpoint-full-gsm8k
+
+python "$observer" prepare "$smoke" --reuse-baseline "$baseline" --smoke
+TSE_STUDY_DIR="$smoke" sbatch --gres=gpu:1 --time=00:20:00 "$launcher" prompt_b full
+TSE_STUDY_DIR="$smoke" sbatch --gres=gpu:2 --time=00:20:00 "$launcher" full_fusion full
+```
+
+After the smoke study verifies both arms, submit the full comparison.
+
+```bash
+python "$observer" prepare "$study" --reuse-baseline "$baseline"
+TSE_STUDY_DIR="$study" sbatch --gres=gpu:1 --time=07:00:00 "$launcher" prompt_b full
+TSE_STUDY_DIR="$study" sbatch --gres=gpu:2 --time=07:00:00 "$launcher" full_fusion full
+```
+
+`full_fusion` records disagreement on its own trajectory. The first 20
+questions set the early JSD bin boundaries. The final plots use the other
+1,299 questions, and `summary.json` includes paired scores for the entire
+test set. The archived A scores are copied and paired by document ID and hash.
+
+## Early-only and late-only fusion
+
+These arms reuse the prompts, checkpoint snapshots, and generation settings
+from a completed full GSM8K study. A step is early when less than 10% of the
+canvas is filled before it commits. With the 256-token canvas and 64-step
+schedule, early-only fusion uses both views for steps 0–6 and late-only
+fusion uses both for steps 7–63. Outside its fusion window, each arm uses A
+for both positions and tokens and skips B's forward pass.
+
+```bash
+cd /home/juan.guevara/naruto/tse-ensemble-building-through-experiements
+if [[ -f /home/juan.guevara/.zshrc ]]; then source /home/juan.guevara/.zshrc; fi
+source /apps/local/conda_init.sh
+conda activate dllm
+studies=/home/juan.guevara/naruto/tse-ensemble-building-through-experiements/.logs/tse-study
+observer=/home/juan.guevara/naruto/tse-ensemble-building-through-experiements/scripts/tse/gsm8k_study.py
+launcher=/home/juan.guevara/naruto/tse-ensemble-building-through-experiements/scripts/tse/gsm8k_slurm.sh
+
+# Prepare only if these study directories do not already exist.
+python "$observer" prepare "$studies/prompt-fusion-windows" --fusion-windows-from "$studies/main-full-gsm8k"
+python "$observer" prepare "$studies/checkpoint-fusion-windows" --fusion-windows-from "$studies/cross-checkpoint-full-gsm8k"
+
+for arm in early_fusion late_fusion; do
+    TSE_STUDY_DIR="$studies/prompt-fusion-windows" sbatch --partition=cscc-gpu-p --qos=cscc-gpu-qos --gres=gpu:1 --time=07:00:00 "$launcher" "$arm" full
+    TSE_STUDY_DIR="$studies/checkpoint-fusion-windows" sbatch --partition=cscc-gpu-p --qos=cscc-gpu-qos --gres=gpu:2 --time=07:00:00 "$launcher" "$arm" full
+done
+```
+
+Check an existing manifest with `python "$observer" check "$studies/prompt-fusion-windows"`
+or the equivalent checkpoint path. Each arm streams grades and actual commit
+positions and token IDs to `questions.jsonl`. JSD and fusion-versus-A proposal
+differences are recorded during the active window. The local `summary.json`
+tracks coverage, second-view passes, both graders, and paired fixes and breaks
+against the archived standalone A and full fusion. When both arms verify all
+questions, `window_trajectories.png` shows disagreement and position changes
+for fixes, breaks, and unchanged grades relative to A.
+
+Rebuild the local report with
+`python "$observer" watch "$studies/prompt-fusion-windows" --once`
+or the corresponding checkpoint directory.
+
+## Equal-budget fusion windows on Slurm
+
+The four arms fuse for exactly eight forward passes of view B at zero-based
+steps 0–7, 16–23, 32–39, or 56–63. Each uses A at every other step. The
+two studies run on all 1,319 questions and reuse the corresponding archived
+standalone and full-fusion answers. The reports compare each window against
+A and full fusion, and compare the eight-step windows directly to each other.
+
+Use the isolated worktree and its pinned evaluation-harness revision. For a
+repeat, prepare fresh directories so each attempt has its own manifest, job
+logs, results, and plots.
+
+```bash
+cd /home/juan.guevara/naruto/tse-gsm8k-window-sweep
+if [[ -f /home/juan.guevara/.zshrc ]]; then source /home/juan.guevara/.zshrc; fi
+source /apps/local/conda_init.sh
+conda activate dllm
+archive=/home/juan.guevara/naruto/tse-ensemble-building-through-experiements/.logs/tse-study
+studies=/home/juan.guevara/naruto/tse-gsm8k-window-sweep/.logs/tse-study
+observer=/home/juan.guevara/naruto/tse-gsm8k-window-sweep/scripts/tse/gsm8k_study.py
+launcher=/home/juan.guevara/naruto/tse-gsm8k-window-sweep/scripts/tse/gsm8k_window_sweep_slurm.sh
+
+# Prepare only when the named directories do not already exist.
+python "$observer" prepare "$studies/prompt-window-sweep" --equal-budget --fusion-windows-from "$archive/main-full-gsm8k"
+python "$observer" prepare "$studies/checkpoint-window-sweep" --equal-budget --fusion-windows-from "$archive/cross-checkpoint-full-gsm8k"
+
+sbatch "$launcher" "$studies/prompt-window-sweep"
+sbatch --gres=gpu:2 "$launcher" "$studies/checkpoint-window-sweep"
+```
+
+The launcher defaults to `long`, QoS `gpu-12`, and one job per window
+in each array. Array indices 0–3 select the four windows in the order above.
+To inspect an evaluation command, run
+`bash "$launcher" "$studies/prompt-window-sweep" --dry-run 0`.

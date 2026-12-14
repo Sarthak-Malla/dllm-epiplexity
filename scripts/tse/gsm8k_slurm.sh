@@ -9,7 +9,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=24
 #SBATCH --mem=64G
-#SBATCH --exclude=gpu-03,gpu-05,gpu-06,gpu-21,gpu-52,gpu-56
+#SBATCH --exclude=gpu-03,gpu-05,gpu-06,gpu-07,gpu-21,gpu-52,gpu-56
 #SBATCH --time=03:00:00
 
 set -eo pipefail
@@ -66,6 +66,7 @@ instruction_b="Write the equations and check each calculation."
 temperature_b=1.0
 position_source=fused
 token_source=fused
+fusion_window=""
 
 case "$arm" in
     prompt_a)
@@ -84,6 +85,9 @@ case "$arm" in
         ;;
     full_fusion)
         ;;
+    early_fusion) fusion_window=early ;;
+    late_fusion) fusion_window=late ;;
+    steps_*) fusion_window=interval ;;
     identical_single|identical_fusion|temperature_single|temperature_fusion)
         instruction_a=""
         instruction_b=""
@@ -114,10 +118,11 @@ fi
 cd -- "$worktree"
 
 checkpoint=GSAI-ML/LLaDA-8B-Instruct
+auxiliary_checkpoint=""
 study_args=()
 if [[ -n "${TSE_STUDY_DIR:-}" ]]; then
-    if [[ "$limit" != full || ! "$arm" =~ ^(prompt_a|prompt_b|full_fusion)$ ]]; then
-        echo "A study uses full with prompt_a, prompt_b, or full_fusion." >&2
+    if [[ "$limit" != full || ! "$arm" =~ ^(prompt_a|prompt_b|full_fusion|early_fusion|late_fusion|steps_[0-9]{2}_[0-9]{2})$ ]]; then
+        echo "Unsupported arm or question limit for a GSM8K study." >&2
         exit 2
     fi
     study_dir="$(cd -- "$TSE_STUDY_DIR" && pwd)"
@@ -126,13 +131,45 @@ if [[ -n "${TSE_STUDY_DIR:-}" ]]; then
         exit 2
     fi
     study_manifest="$study_dir/manifest.json"
+    phase="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["phase"])' "$study_manifest")"
+    if [[ "$phase" == fusion_windows && -z "$fusion_window" ||
+          "$phase" != fusion_windows && -n "$fusion_window" ]]; then
+        echo "Window arms require a fusion-window manifest." >&2
+        exit 2
+    fi
+    if [[ "$fusion_window" == interval ]]; then
+        fusion_window="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fusion_intervals"][sys.argv[2]])' "$study_manifest" "$arm")"
+    elif [[ "$phase" == fusion_windows ]] && python3 -c 'import json,sys; sys.exit("fusion_intervals" not in json.load(open(sys.argv[1])))' "$study_manifest"; then
+        echo "Equal-budget studies require a fixed-step interval arm." >&2
+        exit 2
+    fi
     checkpoint="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot"])' "$study_manifest")"
+    checkpoint_b="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("snapshot_b", ""))' "$study_manifest")"
+    if [[ -n "$checkpoint_b" ]]; then
+        instruction_a="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["instruction"])' "$study_manifest")"
+        instruction_b="$instruction_a"
+        case "$arm" in
+            prompt_a) echo "The cross-checkpoint study reuses the archived A scores." >&2; exit 2 ;;
+            prompt_b) checkpoint="$checkpoint_b" ;;
+            full_fusion|early_fusion|late_fusion|steps_*) auxiliary_checkpoint="$checkpoint_b" ;;
+        esac
+    fi
     study_args=(--samples "$study_dir/samples.json")
+elif [[ -n "$fusion_window" ]]; then
+    echo "Set TSE_STUDY_DIR to a prepared fusion-window study." >&2
+    exit 2
 fi
 canvas_size=256
 model_args="pretrained=$checkpoint,dtype=bfloat16,max_new_tokens=$canvas_size,steps=64,block_size=$canvas_size"
 model_args+=",instruction_a=$instruction_a,instruction_b=$instruction_b"
 model_args+=",position_source=$position_source,token_source=$token_source,alpha=0.5,temperature_a=1.0,temperature_b=$temperature_b"
+if [[ -n "$auxiliary_checkpoint" ]]; then
+    model_args+=",pretrained_b=$auxiliary_checkpoint"
+fi
+if [[ -n "$fusion_window" ]]; then
+    # Reuse the archived full-fusion settings verbatim for this comparison.
+    model_args="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["archived_model_args"])' "$study_manifest"),fusion_window=$fusion_window"
+fi
 output_path="$worktree/.logs/tse-gsm8k/$arm/${SLURM_JOB_ID:-dry-run}"
 if [[ -n "${study_dir:-}" ]]; then
     output_path="$study_dir/$arm"

@@ -20,7 +20,7 @@ def get_model(
     Args:
         model_args: Dataclass or namespace containing model parameters, or None to use **kwargs.
         config: Optional transformers.PretrainedConfig to use instead of loading from the checkpoint.
-        **kwargs: Override or supply params when model_args is None (e.g. model_name_or_path, dtype).
+        **kwargs: Overrides such as model_name_or_path, dtype, or device_map.
 
     Returns:
         transformers.PreTrainedModel
@@ -37,13 +37,16 @@ def get_model(
         "attn_implementation", getattr(model_args, "attn_implementation", None)
     )
 
-    # Device map: skip when ZeRO-3
-    device_map = (
-        {"": accelerate.PartialState().local_process_index}
-        if not transformers.modeling_utils.is_deepspeed_zero3_enabled()
-        and torch.cuda.is_available()
-        else None
-    )
+    if "device_map" in kwargs:
+        device_map = kwargs["device_map"]
+    else:
+        # Place the model on the local process GPU unless ZeRO-3 handles placement.
+        device_map = (
+            {"": accelerate.PartialState().local_process_index}
+            if not transformers.modeling_utils.is_deepspeed_zero3_enabled()
+            and torch.cuda.is_available()
+            else None
+        )
 
     quant_config = None
     if load_in_4bit and transformers.utils.is_bitsandbytes_available():
