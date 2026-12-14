@@ -83,6 +83,9 @@ class _PromptBatch:
 @dataclass
 class TSESampler(BaseSampler):
     auxiliary_model: PreTrainedModel | None = None
+    commit_transform: Callable[
+        [int, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]
+    ] | None = None
 
     @torch.no_grad()
     def sample(
@@ -201,6 +204,8 @@ class TSESampler(BaseSampler):
             confidence.masked_fill_(continuation != mask_id, -torch.inf)
             positions = confidence.topk(count, dim=1).indices
             tokens = proposals.gather(1, positions)
+            if self.commit_transform is not None:
+                positions, tokens = self.commit_transform(step, positions, tokens)
             continuation.scatter_(1, positions, tokens)
             if trace is not None:
                 if windowed:

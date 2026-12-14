@@ -123,6 +123,25 @@ def test_cross_checkpoint_requires_two_gpus_before_loading(monkeypatch):
         LLaDATSEEvalHarness(pretrained="checkpoint-a", pretrained_b="checkpoint-b")
 
 
+def test_commit_replay_changes_one_slot_then_returns_to_a(sampler):
+    from dllm.pipelines.tse.commit_replay import CommitReplay
+
+    plan = {"expected_a_commit": [[0, 1]], "remove": [0, 1], "insert": [1, 2]}
+    config = TSESamplerConfig(max_new_tokens=2, steps=2, position_source="a", token_source="a")
+    control = CommitReplay(plan, change=False)
+    sampler.commit_transform = control
+    assert sampler.sample([[3]], config).tolist() == [[1, 2]]
+    swap = CommitReplay(plan, change=True)
+    sampler.commit_transform = swap
+    assert sampler.sample([[3]], config).tolist() == [[1, 2]]
+    assert control.records[0]["committed"] == [(0, 1)]
+    assert swap.records[0] == {"step": 0, "a_proposed": [(0, 1)], "committed": [(1, 2)]}
+    assert swap.records[1]["a_proposed"] == swap.records[1]["committed"] == [(0, 1)]
+    assert len(sampler.model.calls) == 4
+    with pytest.raises(RuntimeError, match="differs from the archive"):
+        CommitReplay(plan, change=True)(0, torch.tensor([[1]]), torch.tensor([[1]]))
+
+
 @pytest.mark.parametrize("separate_checkpoint", [False, True])
 def test_fusion_windows_keep_shared_prefix_and_only_run_b_inside_window(sampler, separate_checkpoint):
     if separate_checkpoint:
