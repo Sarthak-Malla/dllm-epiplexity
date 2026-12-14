@@ -16,7 +16,7 @@
 # Submit with the prepared study directory. Request two GPUs for checkpoint fusion.
 set -euo pipefail
 
-worktree="${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+worktree="${TSE_SWEEP_SOURCE:-${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}}"
 study_dir="$(cd -- "${1:?Specify the prepared equal-budget study directory}" && pwd)"
 mode=()
 if [[ "${2:-}" == --dry-run ]]; then

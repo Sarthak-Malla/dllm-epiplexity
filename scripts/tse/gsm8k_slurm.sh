@@ -109,7 +109,7 @@ case "$arm" in
         ;;
 esac
 
-worktree="${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+worktree="${TSE_SWEEP_SOURCE:-${SLURM_SUBMIT_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}}"
 harness="$worktree/lm-evaluation-harness"
 if [[ ! -f "$harness/lm_eval/__init__.py" || ! -f "$worktree/dllm/pipelines/tse/eval.py" ]]; then
     echo "Run from the TSE worktree with its lm-evaluation-harness initialized." >&2

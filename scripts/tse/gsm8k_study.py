@@ -260,6 +260,9 @@ def prepare_windows(directory, archive, equal_budget=False, decoding_steps=None)
 
 
 def git_revision(path):
+    export_revision = ROOT / ".tse-source-revision"
+    if path == ROOT and export_revision.is_file():
+        return export_revision.read_text().strip()
     return subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
 
 
