@@ -248,12 +248,14 @@ or the corresponding checkpoint directory.
 
 ## Equal-budget fusion windows on Slurm
 
-The four arms start fusion at 0%, 25%, 50%, and 87.5% of decoding and use
-view B for 12.5% of the steps. Preparation rounds the common window width
-to the nearest step, with half steps rounded up, and anchors the last window
-at the end of decoding. At 64 steps the windows are 0–7, 16–23, 32–39, and
-56–63. At 80 steps they are 0–9, 20–29, 40–49, and 70–79. The manifest
-records both the percentage regions and the resolved step intervals.
+The four arms fuse in adjacent quarters of decoding, starting at 0%, 25%,
+50%, and 75%. Preparation rounds the shared boundaries to the nearest
+step, with half steps rounded up, so every decoding step belongs to exactly
+one window. Use a step count divisible by four for identical forward-pass
+budgets. Other step counts produce windows whose widths differ by at most
+one pass. At 64 steps the windows are 0–15, 16–31, 32–47, and 48–63.
+At 80 steps they are 0–19, 20–39, 40–59, and 60–79. The manifest records
+both the percentage ranges and the resolved step intervals.
 
 Each arm uses A at every other step and evaluates all 1,319 questions.
 With the archived step count, the reports reuse the standalone and
@@ -275,11 +277,11 @@ observer=/home/juan.guevara/naruto/tse-gsm8k-window-sweep/scripts/tse/gsm8k_stud
 launcher=/home/juan.guevara/naruto/tse-gsm8k-window-sweep/scripts/tse/gsm8k_window_sweep_slurm.sh
 
 # Prepare only when the named directories do not already exist.
-python "$observer" prepare "$studies/prompt-window-sweep-percent" --equal-budget --fusion-windows-from "$archive/main-full-gsm8k"
-python "$observer" prepare "$studies/checkpoint-window-sweep-percent" --equal-budget --fusion-windows-from "$archive/cross-checkpoint-full-gsm8k"
+python "$observer" prepare "$studies/prompt-window-sweep-quarters" --equal-budget --fusion-windows-from "$archive/main-full-gsm8k"
+python "$observer" prepare "$studies/checkpoint-window-sweep-quarters" --equal-budget --fusion-windows-from "$archive/cross-checkpoint-full-gsm8k"
 
-sbatch "$launcher" "$studies/prompt-window-sweep-percent"
-sbatch --gres=gpu:2 "$launcher" "$studies/checkpoint-window-sweep-percent"
+sbatch "$launcher" "$studies/prompt-window-sweep-quarters"
+sbatch --gres=gpu:2 "$launcher" "$studies/checkpoint-window-sweep-quarters"
 ```
 
 The launcher defaults to `long`, QoS `gpu-12`, and one job per window
@@ -290,4 +292,4 @@ For a manifest prepared with a different step count, include index 4
 `sbatch --array=0-3,5 --gres=gpu:2 "$launcher" "$study"` and
 `sbatch --array=4 "$launcher" "$study"` so standalone A uses one GPU.
 To inspect an evaluation command, run
-`bash "$launcher" "$studies/prompt-window-sweep-percent" --dry-run 0`.
+`bash "$launcher" "$studies/prompt-window-sweep-quarters" --dry-run 0`.

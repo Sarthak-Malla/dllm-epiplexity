@@ -25,10 +25,10 @@ import numpy as np
 ARMS = ("prompt_a", "prompt_b", "full_fusion")
 WINDOW_ARMS = ("early_fusion", "late_fusion")
 WINDOW_PERCENTAGES = {
-    "window_1": (0, 12.5),
-    "window_2": (25, 37.5),
-    "window_3": (50, 62.5),
-    "window_4": (87.5, 100),
+    "window_1": (0, 25),
+    "window_2": (25, 50),
+    "window_3": (50, 75),
+    "window_4": (75, 100),
 }
 FILTER = "flexible-extract"
 MODEL = "GSAI-ML/LLaDA-8B-Instruct"
@@ -183,13 +183,11 @@ def write_manifest(directory, manifest):
 
 
 def resolve_window_intervals(steps):
-    # Round the common width once so every window spends the same budget.
-    width = int(steps * 0.125 + 0.5)
-    intervals = {}
-    for arm, (lower, _) in WINDOW_PERCENTAGES.items():
-        start = min(int(steps * lower / 100 + 0.5), steps - width)
-        intervals[arm] = f"{start}:{start + width}"
-    return intervals
+    # Round shared boundaries half up so no step is skipped or counted twice.
+    return {
+        arm: f"{(steps * lower + 50) // 100}:{(steps * upper + 50) // 100}"
+        for arm, (lower, upper) in WINDOW_PERCENTAGES.items()
+    }
 
 
 def prepare_windows(directory, archive, equal_budget=False, decoding_steps=None):
@@ -258,7 +256,7 @@ def prepare_windows(directory, archive, equal_budget=False, decoding_steps=None)
         **({"sweep_launcher_sha256": hashlib.sha256(SWEEP_LAUNCHER.read_bytes()).hexdigest()}
            if equal_budget else {}),
     })
-    print(f"Prepared {'four equal-budget windows' if equal_budget else 'early and late fusion'} at {directory}")
+    print(f"Prepared {'four adjacent fusion windows' if equal_budget else 'early and late fusion'} at {directory}")
 
 
 def git_revision(path):
@@ -923,7 +921,7 @@ def main():
     prep.add_argument("--reuse-baseline", type=Path, help="Archived A scores for the two-checkpoint study")
     prep.add_argument("--smoke", action="store_true", help="Verify the cross-checkpoint study on two questions")
     prep.add_argument("--fusion-windows-from", type=Path, help="Completed full GSM8K study for window ablations")
-    prep.add_argument("--equal-budget", action="store_true", help="Prepare four 12.5%% fusion windows")
+    prep.add_argument("--equal-budget", action="store_true", help="Prepare four adjacent 25%% fusion windows")
     prep.add_argument("--steps", type=int, help="Override the archived decoding step count for the sweep")
     check = commands.add_parser("check")
     check.add_argument("directory", type=Path)
