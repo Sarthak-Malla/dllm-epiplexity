@@ -24,9 +24,11 @@ import numpy as np
 
 ARMS = ("prompt_a", "prompt_b", "full_fusion")
 WINDOW_ARMS = ("early_fusion", "late_fusion")
-EQUAL_BUDGET_WINDOWS = {
-    f"steps_{start:02d}_{start + 8:02d}": f"{start}:{start + 8}"
-    for start in (0, 16, 32, 56)
+WINDOW_PERCENTAGES = {
+    "window_1": (0, 12.5),
+    "window_2": (25, 37.5),
+    "window_3": (50, 62.5),
+    "window_4": (87.5, 100),
 }
 FILTER = "flexible-extract"
 MODEL = "GSAI-ML/LLaDA-8B-Instruct"
@@ -180,7 +182,17 @@ def write_manifest(directory, manifest):
     (directory / "samples.json").write_text(json.dumps({manifest["task"]: manifest["doc_ids"]}) + "\n")
 
 
-def prepare_windows(directory, archive, equal_budget=False):
+def resolve_window_intervals(steps):
+    # Round the common width once so every window spends the same budget.
+    width = int(steps * 0.125 + 0.5)
+    intervals = {}
+    for arm, (lower, _) in WINDOW_PERCENTAGES.items():
+        start = min(int(steps * lower / 100 + 0.5), steps - width)
+        intervals[arm] = f"{start}:{start + width}"
+    return intervals
+
+
+def prepare_windows(directory, archive, equal_budget=False, decoding_steps=None):
     archived = json.loads((archive / "manifest.json").read_text())
     summary = json.loads((archive / "summary.json").read_text())
     ids = list(range(1319))
@@ -221,11 +233,26 @@ def prepare_windows(directory, archive, equal_budget=False):
         if finished(archive, arm) != 0 or read_rows(path).keys() != set(ids):
             raise ValueError(f"Missing verified archive rows for {arm}")
         references[arm] = hashlib.sha256(path.read_bytes()).hexdigest()
+    archive_steps = int(generation["steps"])
+    steps = archive_steps if decoding_steps is None else decoding_steps
+    canvas_size = int(generation["max_new_tokens"])
+    if not 8 <= steps <= canvas_size:
+        raise ValueError(f"Use between 8 and {canvas_size} decoding steps")
+    live_controls = ["prompt_a", "full_fusion"] if steps != archive_steps else []
+    generation["steps"] = str(steps)
     write_manifest(directory, {
         **archived, "phase": "fusion_windows", "diagnostic_ids": [],
         "window_archive": str(archive), "window_reference_sha256": references,
         "archived_model_args": model_args,
-        **({"fusion_intervals": EQUAL_BUDGET_WINDOWS} if equal_budget else {}),
+        "window_model_args": ",".join(f"{key}={value}" for key, value in generation.items()),
+        "decoding_steps": steps,
+        "window_controls": live_controls,
+        **({
+            "fusion_interval_percentages": WINDOW_PERCENTAGES,
+            "fusion_intervals": resolve_window_intervals(steps),
+        } if equal_budget else {}),
+        # Controls only need their final grades. Window arms always trace.
+        **({"trace_arm": ""} if live_controls else {}),
         "worktree_revision": git_revision(ROOT), "source_sha256": source_hashes(),
         "launcher_sha256": hashlib.sha256(LAUNCHER.read_bytes()).hexdigest(),
         **({"sweep_launcher_sha256": hashlib.sha256(SWEEP_LAUNCHER.read_bytes()).hexdigest()}
@@ -626,6 +653,9 @@ class WindowReporter:
             for arm, bounds in manifest.get("fusion_intervals", {}).items()
         }
         self.arms = tuple(self.intervals) or WINDOW_ARMS
+        self.percentages = manifest.get("fusion_interval_percentages", {})
+        self.decoding_steps = manifest.get("decoding_steps", 64)
+        self.run_arms = (*self.arms, *manifest.get("window_controls", []))
         archive = Path(manifest["window_archive"])
         self.references = {}
         for arm, digest in manifest["window_reference_sha256"].items():
@@ -633,16 +663,15 @@ class WindowReporter:
             if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise ValueError(f"Archived {arm} rows changed")
             self.references[arm] = read_rows(path)
-        self.records = {arm: {} for arm in self.arms}
-        self.offsets = dict.fromkeys(self.arms, 0)
+        self.records = {arm: {} for arm in self.run_arms}
+        self.offsets = dict.fromkeys(self.run_arms, 0)
         self.previous = None
 
     def close(self):
         pass
 
     def update(self):
-        statuses = [finished(self.directory, arm) for arm in self.arms]
-        reference = self.references["prompt_a"]
+        statuses = [finished(self.directory, arm) for arm in self.run_arms]
         for arm, records in self.records.items():
             before = set(records)
             path = self.directory / arm / "questions.jsonl"
@@ -653,13 +682,15 @@ class WindowReporter:
                         or any(other[doc_id]["doc_hash"] != row["doc_hash"]
                                for other in self.references.values())):
                     raise ValueError(f"Unexpected {arm} row for question {doc_id}")
+                if arm not in self.arms:
+                    continue
                 trace = row["trace"]
                 if arm in self.intervals:
                     start, stop = self.intervals[arm]
-                    active = [start <= step < stop for step in range(64)]
+                    active = [start <= step < stop for step in range(self.decoding_steps)]
                 else:
                     active = [(step["progress_bin"] == 0) == (arm == "early_fusion") for step in trace]
-                if len(trace) != 64 or any(
+                if len(trace) != self.decoding_steps or any(
                     step["step"] != i or step["fusion_active"] != active[i]
                     or ("jsd" in step) != step["fusion_active"]
                     for i, step in enumerate(trace)
@@ -681,10 +712,13 @@ class WindowReporter:
                 for name in (FILTER, "strict-match")
             } if rows else {}
             summary["arms"][arm] = {"completed": len(rows), **grades}
+            if arm in self.run_arms:
+                summary["arms"][arm]["exit_status"] = statuses[self.run_arms.index(arm)]
             if arm in self.arms:
                 if arm in self.intervals:
                     summary["arms"][arm]["fusion_interval"] = self.intervals[arm]
-                summary["arms"][arm]["exit_status"] = statuses[self.arms.index(arm)]
+                if arm in self.percentages:
+                    summary["arms"][arm]["fusion_interval_percent"] = self.percentages[arm]
                 summary["arms"][arm]["mean_b_forward_passes"] = (
                     sum(step["fusion_active"] for row in rows.values() for step in row["trace"])
                     / len(rows) if rows else None
@@ -705,19 +739,20 @@ class WindowReporter:
                     "net_gain_ci": interval(fixes, breaks, n) if final else None,
                 }
         if final:
-            self.plot(reference)
+            self.plot(all_records["prompt_a"])
         temporary = self.directory / "summary.json.tmp"
         temporary.write_text(json.dumps(summary, indent=2) + "\n")
         temporary.replace(self.directory / "summary.json")
         self.previous = progress
-        coverage = " ".join(f"{arm}={count}" for arm, count in zip(self.arms, counts))
+        coverage = " ".join(f"{arm}={count}" for arm, count in zip(self.run_arms, counts))
         print(f"{self.directory.name}: {coverage} of {len(self.expected)}", flush=True)
         return final, statuses
 
     def plot(self, reference):
         fig, axes = plt.subplots(2, len(self.arms), figsize=(5 * len(self.arms), 6),
                                  layout="constrained", sharex=True)
-        for col, (arm, records) in enumerate(self.records.items()):
+        for col, arm in enumerate(self.arms):
+            records = self.records[arm]
             groups = defaultdict(lambda: defaultdict(list))
             counts = defaultdict(int)
             for doc_id, row in records.items():
@@ -739,7 +774,10 @@ class WindowReporter:
                     ys = np.array([np.mean(points[stage], axis=0) for stage in sorted(points)])
                     for ax, y in zip(axes[:, col], ys.T):
                         ax.plot(xv, y, "o-", color=color, label=f"{label} ({counts[delta]})")
-            if arm in self.intervals:
+            if arm in self.percentages:
+                start, stop = self.percentages[arm]
+                title = f"{start:g}–{stop:g}% of decoding"
+            elif arm in self.intervals:
                 start, stop = self.intervals[arm]
                 title = f"Steps {start}–{stop - 1}"
             else:
@@ -756,7 +794,7 @@ class WindowReporter:
 def study_arms(directory):
     manifest = json.loads((directory / "manifest.json").read_text())
     if manifest["phase"] == "fusion_windows":
-        return tuple(manifest.get("fusion_intervals", WINDOW_ARMS))
+        return (*manifest.get("fusion_intervals", WINDOW_ARMS), *manifest.get("window_controls", []))
     return ARMS
 
 
@@ -885,12 +923,13 @@ def main():
     prep.add_argument("--reuse-baseline", type=Path, help="Archived A scores for the two-checkpoint study")
     prep.add_argument("--smoke", action="store_true", help="Verify the cross-checkpoint study on two questions")
     prep.add_argument("--fusion-windows-from", type=Path, help="Completed full GSM8K study for window ablations")
-    prep.add_argument("--equal-budget", action="store_true", help="Prepare four eight-step fusion windows")
+    prep.add_argument("--equal-budget", action="store_true", help="Prepare four 12.5%% fusion windows")
+    prep.add_argument("--steps", type=int, help="Override the archived decoding step count for the sweep")
     check = commands.add_parser("check")
     check.add_argument("directory", type=Path)
     runner = commands.add_parser("run")
     runner.add_argument("directory", type=Path)
-    runner.add_argument("arm", choices=ARMS + WINDOW_ARMS + tuple(EQUAL_BUDGET_WINDOWS))
+    runner.add_argument("arm")
     runner.add_argument("command_line", nargs=argparse.REMAINDER)
     monitor = commands.add_parser("watch")
     monitor.add_argument("directory", type=Path)
@@ -900,12 +939,14 @@ def main():
     args = parser.parse_args()
     directory = args.directory.resolve()
     if args.command == "prepare":
+        if args.steps is not None and not args.equal_budget:
+            parser.error("--steps requires --equal-budget")
         if args.equal_budget and not args.fusion_windows_from:
             parser.error("--equal-budget requires --fusion-windows-from")
         if args.fusion_windows_from:
             if args.reuse_baseline or args.from_pilot or args.include_pilot or args.smoke:
                 parser.error("--fusion-windows-from cannot be combined with other preparation options")
-            prepare_windows(directory, args.fusion_windows_from.resolve(), args.equal_budget)
+            prepare_windows(directory, args.fusion_windows_from.resolve(), args.equal_budget, args.steps)
         elif args.reuse_baseline:
             if args.from_pilot or args.include_pilot:
                 parser.error("The cross-checkpoint study calibrates from its own fusion traces")

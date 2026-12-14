@@ -21,7 +21,7 @@ study_dir="$(cd -- "${1:?Specify the prepared equal-budget study directory}" && 
 mode=()
 if [[ "${2:-}" == --dry-run ]]; then
     mode=(--dry-run)
-    index="${3:?Specify a dry-run array index from 0 through 3}"
+    index="${3:?Specify a dry-run array index}"
 else
     index="${SLURM_ARRAY_TASK_ID:?Submit this launcher as a Slurm array}"
 fi
@@ -31,7 +31,7 @@ import sys
 
 with open(sys.argv[1]) as file:
     manifest = json.load(file)
-arms = list(manifest.get("fusion_intervals", {}))
+arms = [*manifest["fusion_intervals"], *manifest.get("window_controls", [])]
 index = int(sys.argv[2])
 if not 0 <= index < len(arms):
     sys.exit("Array index does not select an interval in the study manifest")

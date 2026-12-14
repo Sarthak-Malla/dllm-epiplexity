@@ -87,7 +87,7 @@ case "$arm" in
         ;;
     early_fusion) fusion_window=early ;;
     late_fusion) fusion_window=late ;;
-    steps_*) fusion_window=interval ;;
+    steps_*|window_*) fusion_window=interval ;;
     identical_single|identical_fusion|temperature_single|temperature_fusion)
         instruction_a=""
         instruction_b=""
@@ -121,7 +121,7 @@ checkpoint=GSAI-ML/LLaDA-8B-Instruct
 auxiliary_checkpoint=""
 study_args=()
 if [[ -n "${TSE_STUDY_DIR:-}" ]]; then
-    if [[ "$limit" != full || ! "$arm" =~ ^(prompt_a|prompt_b|full_fusion|early_fusion|late_fusion|steps_[0-9]{2}_[0-9]{2})$ ]]; then
+    if [[ "$limit" != full || ! "$arm" =~ ^(prompt_a|prompt_b|full_fusion|early_fusion|late_fusion|steps_[0-9]{2}_[0-9]{2}|window_[1-4])$ ]]; then
         echo "Unsupported arm or question limit for a GSM8K study." >&2
         exit 2
     fi
@@ -132,20 +132,13 @@ if [[ -n "${TSE_STUDY_DIR:-}" ]]; then
     fi
     study_manifest="$study_dir/manifest.json"
     phase="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["phase"])' "$study_manifest")"
-    if [[ "$phase" == fusion_windows && -z "$fusion_window" ||
-          "$phase" != fusion_windows && -n "$fusion_window" ]]; then
+    if [[ "$phase" != fusion_windows && -n "$fusion_window" ]]; then
         echo "Window arms require a fusion-window manifest." >&2
-        exit 2
-    fi
-    if [[ "$fusion_window" == interval ]]; then
-        fusion_window="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fusion_intervals"][sys.argv[2]])' "$study_manifest" "$arm")"
-    elif [[ "$phase" == fusion_windows ]] && python3 -c 'import json,sys; sys.exit("fusion_intervals" not in json.load(open(sys.argv[1])))' "$study_manifest"; then
-        echo "Equal-budget studies require a fixed-step interval arm." >&2
         exit 2
     fi
     checkpoint="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["snapshot"])' "$study_manifest")"
     checkpoint_b="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("snapshot_b", ""))' "$study_manifest")"
-    if [[ -n "$checkpoint_b" ]]; then
+    if [[ -n "$checkpoint_b" && "$phase" != fusion_windows ]]; then
         instruction_a="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["instruction"])' "$study_manifest")"
         instruction_b="$instruction_a"
         case "$arm" in
@@ -166,9 +159,27 @@ model_args+=",position_source=$position_source,token_source=$token_source,alpha=
 if [[ -n "$auxiliary_checkpoint" ]]; then
     model_args+=",pretrained_b=$auxiliary_checkpoint"
 fi
-if [[ -n "$fusion_window" ]]; then
-    # Reuse the archived full-fusion settings verbatim for this comparison.
-    model_args="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["archived_model_args"])' "$study_manifest"),fusion_window=$fusion_window"
+if [[ "${phase:-}" == fusion_windows ]]; then
+    model_args="$(python3 - "$study_manifest" "$arm" <<'PY'
+import json
+import sys
+
+path, arm = sys.argv[1:]
+with open(path) as file:
+    manifest = json.load(file)
+generation = dict(arg.split("=", 1) for arg in
+                  manifest.get("window_model_args", manifest["archived_model_args"]).split(","))
+windows = manifest.get("fusion_intervals", {"early_fusion": "early", "late_fusion": "late"})
+if arm in windows:
+    generation["fusion_window"] = windows[arm]
+elif arm not in manifest.get("window_controls", []):
+    sys.exit(f"{arm} is not part of this window study")
+elif arm == "prompt_a":
+    generation.update(position_source="a", token_source="a")
+    generation.pop("pretrained_b", None)
+print(",".join(f"{key}={value}" for key, value in generation.items()))
+PY
+)"
 fi
 output_path="$worktree/.logs/tse-gsm8k/$arm/${SLURM_JOB_ID:-dry-run}"
 if [[ -n "${study_dir:-}" ]]; then
