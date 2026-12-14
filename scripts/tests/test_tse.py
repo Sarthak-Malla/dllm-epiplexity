@@ -1,6 +1,7 @@
 """Run the CPU controls with python -m pytest scripts/tests/test_tse.py."""
 
 import copy
+import json
 import runpy
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,21 +17,23 @@ from dllm.pipelines.tse.eval import LLaDATSEEvalHarness
 class ToyDenoiser:
     device = torch.device("cpu")
 
-    def __init__(self):
+    def __init__(self, prefer_b=False, device="cpu"):
         self.calls = []
+        self.prefer_b = prefer_b
+        self.device = torch.device(device)
 
     def __call__(self, input_ids, attention_mask):
         self.calls.append(input_ids.clone())
-        logits = torch.zeros((*input_ids.shape, 6))
+        logits = torch.zeros((*input_ids.shape, 6), device=input_ids.device)
         for row, length in enumerate(attention_mask.sum(dim=1).tolist()):
             start = length - 2
             choices = [[0, 3, 0], [0, 2, 0]]
-            if input_ids[row, 0] == 4:
+            if self.prefer_b or input_ids[row, 0] == 4:
                 choices = [[0, 0, 6], [0, 7, 0]]
-            logits[row, start:length, :3] = torch.tensor(choices)
+            logits[row, start:length, :3] = torch.tensor(choices, device=input_ids.device)
             # This sample is independent of the other rows and attends to its own canvas.
             if input_ids[row, start] != 5:
-                logits[row, start + 1, :3] = torch.tensor([0, 0, 9])
+                logits[row, start + 1, :3] = torch.tensor([0, 0, 9], device=input_ids.device)
             logits[row, start:length, 3:] = -100
         return SimpleNamespace(logits=logits)
 
@@ -41,7 +44,7 @@ def sampler():
     return TSESampler(ToyDenoiser(), tokenizer)
 
 
-def test_identical_views_match_native_and_reuse_forward_pass(sampler):
+def test_identical_views_match_native_with_two_forward_passes(sampler):
     inputs = [[3], [3, 3]]
     options = dict(max_new_tokens=2, block_size=2, steps=2, return_dict=True)
     native = MDLMSampler(sampler.model, sampler.tokenizer)
@@ -49,7 +52,7 @@ def test_identical_views_match_native_and_reuse_forward_pass(sampler):
     sampler.model.calls.clear()
     actual = sampler.sample(inputs, TSESamplerConfig(**options), auxiliary_inputs=inputs)
 
-    assert len(sampler.model.calls) == 2
+    assert len(sampler.model.calls) == 4
     for got, want in zip(actual.histories, expected.histories):
         assert got.tolist() == [
             want[i, len(prompt) : len(prompt) + 2].tolist()
@@ -91,10 +94,124 @@ def test_weight_endpoints_only_run_the_selected_view(sampler, alpha, first_token
     assert [call[0, 0].item() for call in sampler.model.calls] == [first_token] * 2
 
 
-def test_temperature_only_uses_one_forward_per_step(sampler):
+def test_temperature_fusion_runs_both_views(sampler):
     config = TSESamplerConfig(max_new_tokens=2, steps=2, temperature_b=0.5)
     sampler.sample([[3]], config)
-    assert len(sampler.model.calls) == 2
+    assert len(sampler.model.calls) == 4
+
+
+@pytest.mark.parametrize(
+    ("source", "final", "calls"),
+    [("a", [1, 2], (2, 0)), ("b", [2, 1], (0, 2)), ("fused", [2, 1], (2, 2))],
+)
+def test_cross_checkpoint_dispatch_with_identical_prompts(sampler, source, final, calls):
+    sampler.auxiliary_model = ToyDenoiser(prefer_b=True)
+    config = TSESamplerConfig(
+        max_new_tokens=2, steps=2, position_source=source, token_source=source,
+    )
+    result = sampler.sample([[3]], config, auxiliary_inputs=[[3]])
+    assert result.tolist() == [final]
+    assert (len(sampler.model.calls), len(sampler.auxiliary_model.calls)) == calls
+    if source == "fused":
+        for a, b in zip(sampler.model.calls, sampler.auxiliary_model.calls):
+            torch.testing.assert_close(a, b)
+
+
+def test_cross_checkpoint_requires_two_gpus_before_loading(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with pytest.raises(ValueError, match="two visible CUDA GPUs"):
+        LLaDATSEEvalHarness(pretrained="checkpoint-a", pretrained_b="checkpoint-b")
+
+
+@pytest.mark.parametrize("separate_checkpoint", [False, True])
+def test_fusion_windows_keep_shared_prefix_and_only_run_b_inside_window(sampler, separate_checkpoint):
+    if separate_checkpoint:
+        sampler.auxiliary_model = ToyDenoiser(prefer_b=True)
+    options = dict(max_new_tokens=2, steps=2, return_dict=True)
+    primary = [[3]]
+    auxiliary = [[3]] if separate_checkpoint else [[4, 4]]
+    baseline = sampler.sample(
+        primary, TSESamplerConfig(**options, position_source="a", token_source="a"),
+        auxiliary_inputs=auxiliary,
+    )
+    full = sampler.sample(primary, TSESamplerConfig(**options), auxiliary_inputs=auxiliary)
+    for window, expected_prefix, flags in (
+        ("early", full.histories[1], [True, False]),
+        ("late", baseline.histories[1], [False, True]),
+    ):
+        sampler.model.calls.clear()
+        if separate_checkpoint:
+            sampler.auxiliary_model.calls.clear()
+        trace = []
+        result = sampler.sample(
+            primary, TSESamplerConfig(**options, fusion_window=window),
+            auxiliary_inputs=auxiliary, trace_step=trace.append,
+        )
+        torch.testing.assert_close(result.histories[1], expected_prefix)
+        assert [step["fusion_active"] for step in trace] == flags
+        assert ["jsd" in step for step in trace] == flags
+        assert [step["progress_bin"] for step in trace] == [0, 5]
+        if separate_checkpoint:
+            assert len(sampler.model.calls) == 2
+            call, = sampler.auxiliary_model.calls
+        else:
+            assert len(sampler.model.calls) == 3
+            call, = (call for call in sampler.model.calls if call[0, 0] == 4)
+        fused_step = flags.index(True)
+        torch.testing.assert_close(call[:, -2:], result.histories[fused_step])
+        for i, step in enumerate(trace):
+            assert result.histories[i + 1][0, step["committed_positions"]].tolist() == step["committed_token_ids"]
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
+def test_cross_checkpoint_fusion_moves_shared_state_between_gpus(sampler):
+    sampler.model = ToyDenoiser(device="cuda:0")
+    sampler.auxiliary_model = ToyDenoiser(prefer_b=True, device="cuda:1")
+    steps = []
+    result = sampler.sample([[3]], TSESamplerConfig(max_new_tokens=2, steps=2), trace_step=steps.append)
+    assert result.device == torch.device("cuda:0")
+    assert result.tolist() == [[2, 1]]
+    assert len(steps) == 2
+    for a, b in zip(sampler.model.calls, sampler.auxiliary_model.calls):
+        assert a.device == torch.device("cuda:0")
+        assert b.device == torch.device("cuda:1")
+        torch.testing.assert_close(a.cpu(), b.cpu())
+
+
+def test_cross_checkpoint_report_uses_fusion_traces_and_archived_scores(tmp_path):
+    from dllm.pipelines.tse.trace import summarize_step
+
+    study_script = Path(__file__).resolve().parents[1] / "tse/gsm8k_study.py"
+    reporter_class = runpy.run_path(str(study_script))["Reporter"]
+    manifest = {
+        "doc_ids": [0, 1], "decoding_mode": "full_canvas", "trace_arm": "full_fusion",
+        "bin_edges": [], "pilot_overlap_ids": [0],
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    a = torch.tensor([[[.9, .1], [.9, .1]]])
+    b = a.flip(-1)
+    step = summarize_step({"a": a, "b": b, "fused": (a + b) / 2}, torch.tensor([True, True]), 1, 0, False)
+    for arm, grades in (("prompt_a", (1, 0)), ("prompt_b", (0, 1)), ("full_fusion", (1, 1))):
+        path = tmp_path / arm
+        path.mkdir()
+        (path / "exit_status").write_text("0\n")
+        with (path / "questions.jsonl").open("w") as log:
+            for doc_id, correct in enumerate(grades):
+                row = {
+                    "doc_id": doc_id, "doc_hash": str(doc_id), "arm": arm,
+                    "grades": {"flexible-extract": correct, "strict-match": correct},
+                    "trace": [step] if arm == "full_fusion" else [],
+                }
+                log.write(json.dumps(row) + "\n")
+
+    reporter = reporter_class(tmp_path, use_wandb=False)
+    assert reporter.update() == (True, [0, 0, 0])
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["trace_arm"] == "full_fusion"
+    assert summary["bin_edges"] == [step["jsd"]]
+    assert summary["comparisons"]["prompt_a"]["n"] == 2
+    assert summary["nonpilot"]["comparisons"]["prompt_a"]["fixes"] == 1
+    assert summary["nonpilot"]["comparisons"]["prompt_b"]["fixes"] == 0
 
 
 def test_full_canvas_can_commit_last_position_first_and_suppresses_mask(sampler):

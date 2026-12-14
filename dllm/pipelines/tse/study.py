@@ -25,6 +25,7 @@ class StudyLog:
         self.arm = arm
         settings = json.loads(Path(manifest).read_text())
         self.ids = settings["doc_ids"]
+        self.trace_arm = settings.get("trace_arm", "prompt_a")
         self.diagnostic_ids = set(settings["diagnostic_ids"])
         self.task = get_task_dict(["gsm8k_cot"])["gsm8k_cot"]
         if len(self.task.eval_docs) != 1319:

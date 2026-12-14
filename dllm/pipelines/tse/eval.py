@@ -1,10 +1,10 @@
-"""Evaluate same-checkpoint TSE with python -m dllm.pipelines.tse.eval --help."""
+"""Evaluate TSE with python -m dllm.pipelines.tse.eval --help."""
 
 import hashlib
 import json
 import socket
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import torch
 from lm_eval.__main__ import cli_evaluate
@@ -12,6 +12,7 @@ from lm_eval.api.registry import register_model
 from lm_eval.models.utils import handle_stop_sequences
 from tqdm import tqdm
 
+from dllm import utils
 from dllm.core.eval.base import BaseEvalHarness
 from dllm.core.eval.mdlm import _parse_token_list
 from dllm.pipelines.llada.eval import LLaDAEvalConfig
@@ -33,16 +34,22 @@ class LLaDATSEEvalHarness(BaseEvalHarness):
     def __init__(
         self, instruction_a: str = "", instruction_b: str = "",
         study_manifest: str = "", study_arm: str = "", study_output: str = "",
+        pretrained_b: str = "",
         **kwargs,
     ):
         self.instruction_a = instruction_a
         self.instruction_b = instruction_b
+        self.pretrained_b = pretrained_b
         kwargs["suppress_tokens"] = tuple(
             _parse_token_list(kwargs.get("suppress_tokens"))
         )
         for flag in ("temperature", "cfg_scale", "begin_suppress_tokens"):
             if kwargs.get(flag):
                 raise ValueError(f"{flag} is unsupported by the greedy TSE pilot")
+        if pretrained_b and (
+            torch.device(kwargs.get("device", "cuda")).type != "cuda" or torch.cuda.device_count() < 2
+        ):
+            raise ValueError("Two-checkpoint TSE requires two visible CUDA GPUs")
         if study_manifest:
             print(f"Checking CUDA on {socket.gethostname()}", flush=True)
             try:
@@ -62,16 +69,40 @@ class LLaDATSEEvalHarness(BaseEvalHarness):
         self.study = None
         if study_manifest:
             if self.batch_size != 1 or self.world_size != 1:
-                raise ValueError("The GSM8K study runs one example on one GPU per arm")
+                raise ValueError("The GSM8K study requires batch size one and one process per arm")
             print("LLaDA loaded. Preparing GSM8K.", flush=True)
             self.study = StudyLog(study_manifest, study_arm, study_output)
+        if pretrained_b:
+            if self.world_size != 1:
+                raise ValueError("Two-checkpoint TSE requires a single process")
+            auxiliary_args = replace(self.model_args, model_name_or_path=pretrained_b)
+            auxiliary_tokenizer = utils.get_tokenizer(auxiliary_args)
+            self._check_auxiliary_tokenizer(auxiliary_tokenizer)
+            auxiliary_device = torch.device("cuda", 1 if self.model.device.index == 0 else 0)
+            auxiliary_model = utils.get_model(auxiliary_args, device_map={"": auxiliary_device}).eval()
+            if auxiliary_model.device != auxiliary_device:
+                raise RuntimeError(f"Expected auxiliary LLaDA on {auxiliary_device}, got {auxiliary_model.device}")
+            if auxiliary_model.config.vocab_size != self.model.config.vocab_size:
+                raise ValueError("TSE checkpoints must have the same output vocabulary size")
+            self.sampler.auxiliary_model = auxiliary_model
+            print(f"TSE checkpoint devices: A={self.model.device}, B={auxiliary_model.device}", flush=True)
+
+    def _check_auxiliary_tokenizer(self, auxiliary_tokenizer):
+        shared_fields = (
+            "chat_template", "mask_token_id", "pad_token_id", "bos_token_id", "eos_token_id",
+        )
+        if self.tokenizer.get_vocab() != auxiliary_tokenizer.get_vocab() or any(
+            getattr(self.tokenizer, name) != getattr(auxiliary_tokenizer, name)
+            for name in shared_fields
+        ):
+            raise ValueError("TSE checkpoints must share the tokenizer vocabulary and chat format")
 
     @property
     def tokenizer_name(self):
-        settings = json.dumps(
-            [self.instruction_a, self.instruction_b, asdict(self.sampler_config)],
-            sort_keys=True,
-        )
+        config = [self.instruction_a, self.instruction_b, asdict(self.sampler_config)]
+        if self.pretrained_b:
+            config.append(self.pretrained_b)
+        settings = json.dumps(config, sort_keys=True)
         suffix = hashlib.sha256(settings.encode()).hexdigest()[:16]
         return f"{super().tokenizer_name}__tse_{suffix}"
 
@@ -126,7 +157,8 @@ class LLaDATSEEvalHarness(BaseEvalHarness):
             trace = []
             sample_args = {}
             started = time.monotonic()
-            if self.study is not None and self.study.arm == "prompt_a":
+            windowed = self.sampler_config.fusion_window != "full"
+            if self.study is not None and (windowed or self.study.arm == self.study.trace_arm):
                 doc_id = self.study.ids[batch[0].doc_id]
                 sample_args = {
                     "trace_step": trace.append,
@@ -135,6 +167,8 @@ class LLaDATSEEvalHarness(BaseEvalHarness):
             continuation = self.sampler.sample(
                 primary, self.sampler_config, auxiliary_inputs=auxiliary, **sample_args
             )
+            if (self.pretrained_b or windowed) and sample_args and len(trace) != self.sampler_config.steps:
+                raise RuntimeError("Incomplete decoding trace")
             if self.sampler_config.return_dict:
                 continuation = continuation.sequences
             stop_ids = {

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
+from transformers import PreTrainedModel
 
 from dllm.core.samplers.base import BaseSampler, BaseSamplerConfig, BaseSamplerOutput
 from dllm.core.samplers.utils import get_num_transfer_tokens
@@ -26,6 +27,7 @@ class TSESamplerConfig(BaseSamplerConfig):
     position_source: str = "fused"
     token_source: str = "fused"
     suppress_tokens: tuple[int, ...] = ()
+    fusion_window: str = "full"
 
     def __post_init__(self):
         if min(self.max_new_tokens, self.steps) < 1:
@@ -40,6 +42,13 @@ class TSESamplerConfig(BaseSamplerConfig):
         for source in (self.position_source, self.token_source):
             if source not in {"a", "b", "fused"}:
                 raise ValueError("position_source and token_source must be a, b, or fused")
+        if self.fusion_window not in {"full", "early", "late"}:
+            raise ValueError("fusion_window must be full, early, or late")
+        if self.fusion_window != "full" and (
+            self.position_source != "fused" or self.token_source != "fused"
+            or not 0 < self.alpha < 1
+        ):
+            raise ValueError("A partial fusion window requires both sources fused and 0 < alpha < 1")
 
 
 @dataclass
@@ -62,6 +71,8 @@ class _PromptBatch:
 
 @dataclass
 class TSESampler(BaseSampler):
+    auxiliary_model: PreTrainedModel | None = None
+
     @torch.no_grad()
     def sample(
         self,
@@ -102,30 +113,30 @@ class TSESampler(BaseSampler):
         if "fused" in required:
             required.update(("a", "b"))
 
-        prompts = {}
+        models = {"a": self.model, "b": self.auxiliary_model or self.model}
+        views = {}
         for name, batch in (("a", inputs), ("b", auxiliary_inputs)):
             if name in required:
+                view_device = models[name].device
                 token_rows = inputs if batch is None else batch
-                prompts[name] = [
-                    torch.as_tensor(row, device=device, dtype=torch.long)
+                prompts = [
+                    torch.as_tensor(row, device=view_device, dtype=torch.long)
                     for row in token_rows
                 ]
-        same_prompts = "a" in prompts and "b" in prompts and all(
-            torch.equal(a, b) for a, b in zip(prompts["a"], prompts["b"])
-        )
-        views = {
-            name: _PromptBatch.create(rows, continuation, pad_id)
-            for name, rows in prompts.items()
-            if name != "b" or not same_prompts
-        }
+                views[name] = _PromptBatch.create(prompts, continuation.to(view_device), pad_id)
 
         histories = [continuation.clone()] if config.return_dict else None
-        rows = torch.arange(len(inputs), device=device)[:, None]
-        suppress = list(set(config.suppress_tokens) | {mask_id})
-        offsets = torch.arange(config.max_new_tokens, device=device)[None, :]
-        view_positions = {
-            name: view.prompt_lengths[:, None] + offsets for name, view in views.items()
+        rows = {
+            name: torch.arange(len(inputs), device=view.input_ids.device)[:, None]
+            for name, view in views.items()
         }
+        suppress = list(set(config.suppress_tokens) | {mask_id})
+        view_positions = {
+            name: view.prompt_lengths[:, None]
+            + torch.arange(config.max_new_tokens, device=view.input_ids.device)[None, :]
+            for name, view in views.items()
+        }
+        temperatures = {"a": config.temperature_a, "b": config.temperature_b}
         # The schedule sets the count. All remaining masks compete for those slots.
         transfers = get_num_transfer_tokens(
             torch.ones((1, config.max_new_tokens), dtype=torch.bool),
@@ -133,43 +144,58 @@ class TSESampler(BaseSampler):
             self.scheduler,
         )[0].tolist()
 
+        filled = 0
+        windowed = config.fusion_window != "full"
         for step, count in enumerate(transfers):
-            logits = {
-                name: self._canvas_logits(view, rows, view_positions[name], suppress)
-                for name, view in views.items()
-            }
-            if same_prompts:
-                logits["b"] = logits["a"]
-
+            progress_bin = 10 * filled // config.max_new_tokens
+            active = not windowed or (progress_bin == 0) == (config.fusion_window == "early")
+            step_required = required if active else {"a"}
             distributions = {}
-            for name, temperature in (
-                ("a", config.temperature_a),
-                ("b", config.temperature_b),
-            ):
-                if name in required:
-                    distributions[name] = torch.softmax(
-                        logits[name] / temperature, dim=-1
-                    )
-            del logits
-            if "fused" in required:
+            for name, view in views.items():
+                if name not in step_required:
+                    continue
+                if windowed and name == "b":
+                    view.input_ids[rows[name], view_positions[name]] = continuation.to(view.input_ids.device)
+                logits = self._canvas_logits(models[name], view, rows[name], view_positions[name], suppress)
+                distributions[name] = torch.softmax(logits / temperatures[name], dim=-1).to(device)
+                del logits
+            if "fused" in step_required:
                 distributions["fused"] = torch.lerp(
                     distributions["b"], distributions["a"], config.alpha
                 )
 
+            trace = None
             if trace_step is not None and count:
-                trace_step(summarize_step(
-                    distributions, continuation[0] == mask_id, count, step, trace_details,
-                ))
+                if active:
+                    trace = summarize_step(
+                        distributions, continuation[0] == mask_id, count, step, trace_details,
+                    )
+                else:
+                    trace = {
+                        "step": step,
+                        "masks_remaining": config.max_new_tokens - filled,
+                        "fraction_filled": filled / config.max_new_tokens,
+                        "progress_bin": progress_bin,
+                    }
 
-            confidence = distributions[position_source].amax(dim=-1)
-            proposals = distributions[token_source].argmax(dim=-1)
+            confidence = distributions[position_source if active else "a"].amax(dim=-1)
+            proposals = distributions[token_source if active else "a"].argmax(dim=-1)
             del distributions
             confidence.masked_fill_(continuation != mask_id, -torch.inf)
             positions = confidence.topk(count, dim=1).indices
-            continuation.scatter_(1, positions, proposals.gather(1, positions))
+            tokens = proposals.gather(1, positions)
+            continuation.scatter_(1, positions, tokens)
+            if trace is not None:
+                if windowed:
+                    trace.update(fusion_active=active, committed_positions=positions[0].tolist(),
+                                 committed_token_ids=tokens[0].tolist())
+                trace_step(trace)
+            filled += count
 
             for name, view in views.items():
-                view.input_ids[rows, view_positions[name]] = continuation
+                if windowed and name == "b":
+                    continue
+                view.input_ids[rows[name], view_positions[name]] = continuation.to(view.input_ids.device)
             if histories is not None:
                 histories.append(continuation.clone())
 
@@ -177,8 +203,9 @@ class TSESampler(BaseSampler):
             return BaseSamplerOutput(sequences=continuation, histories=histories)
         return continuation
 
-    def _canvas_logits(self, view, rows, positions, suppress):
-        output = self.model(view.input_ids, attention_mask=view.attention_mask)
+    @staticmethod
+    def _canvas_logits(model, view, rows, positions, suppress):
+        output = model(view.input_ids, attention_mask=view.attention_mask)
         logits = output.logits[rows, positions].float()
         logits[..., suppress] = -torch.inf
         return logits
