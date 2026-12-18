@@ -15,6 +15,7 @@
 \usepackage{algorithm}
 % \usepackage{algcompatible}
 \usepackage{tabularx}
+\usepackage[table]{xcolor}
 \usepackage{booktabs}
 %\usepackage{xargs}[2008/03/08]
 \usepackage{amssymb}
@@ -92,6 +93,11 @@ urlcolor=metablue
 %%%baseline stretch
 \renewcommand{\baselinestretch}{1.10}
 
+\definecolor{bestscoreblue}{HTML}{CFE3FF}
+\definecolor{secondscorered}{HTML}{FFD6D6}
+\newcommand{\bestscore}[1]{\cellcolor{bestscoreblue}\textbf{#1}}
+\newcommand{\secondscore}[1]{\cellcolor{secondscorered}#1}
+
 
 
 
@@ -132,7 +138,7 @@ urlcolor=metablue
 % \affiliation[2]{University of Toronto}
 
 \abstract{
-Discrete Diffusion Language Models (dLLMs) generate text non-autoregressively by iteratively denoising masked sequence trajectories offering a compelling non-autoregressive alternative to standard autoregressive (AR) models, yet they suffer from high trajectory variance during early reverse timesteps where noisy contextual states can lead individual models to commit to erroneous, unrecoverable token choices. Model ensembling offers a principled mechnism to regularize these noisy trajectories and combine complementary capabilities. However, ensembling dLLMs present a complex dual-axis challenge of resolving what tokens to predict (Value Space) and where to commit them across the unmasking schedule (Selection Space) without inducing catastrophic trajectory drift or schedule collapse. To solve this, we propose \textbf{Trajectory-Space Soft Ensembling (TSE)}, a formal framework that fuses categorical probability distributions across an arbitrary ensemble of $M \ge 2$ dLLMs while strictly maintaining global noise schedules. TSE will integrate \textbf{Cross-Tokenizer Canvas Alignment (CTCA)} to project heterogeneous model vocabularies and sequence grids onto a unified master canvas. We will then evaluate TSE across mathematical reasoning (GSM8K), code generation (HumanEval), and instruction-following benchmarks under matched step budgets. We expect TSE to systematically mitigate reasoning divergence and boost non-autoregressive decoding quality.
+Discrete Diffusion Language Models (dLLMs) generate text non-autoregressively by iteratively denoising masked sequence trajectories offering a compelling non-autoregressive alternative to standard autoregressive (AR) models, yet they suffer from high trajectory variance during early reverse timesteps where noisy contextual states can lead individual models to commit to erroneous, unrecoverable token choices. Model ensembling offers a principled mechnism to regularize these noisy trajectories and combine complementary capabilities. However, ensembling dLLMs present a complex dual-axis challenge of resolving what tokens to predict (Value Space) and where to commit them across the unmasking schedule (Selection Space) without inducing catastrophic trajectory drift or schedule collapse. To solve this, we propose \textbf{Trajectory-Space Soft Ensembling (TSE)}, a formal framework that fuses categorical probability distributions across an arbitrary ensemble of $M \ge 2$ dLLMs while strictly maintaining global noise schedules. TSE uses \textbf{Cross-Tokenizer Canvas Alignment (CTCA)} to project heterogeneous model vocabularies and sequence grids onto a unified master canvas. Under matched local decoding budgets, the best CTCA configuration improves on the strongest standalone by 9.15 percentage points on HumanEval and by 4.2 points on MATH500 using corrected exact match (9.6 with Math-Verify). On GSM8K, it trails the strongest standalone by 1.59 points.
 }
 
 \metadata[Keywords]{Discrete Diffusion, Multi-Model Ensembling, Non-Autoregressive Generation, Trajectory Planning, Decoding Strategies}
@@ -320,93 +326,104 @@ While TSE introduces a mathematically consistent ensembling formulation for dLLM
 %     \item \textbf{Distribution Fusion \& Sorting}: Fusing distributions across $M$ models takes $\mathcal{O}(M \cdot N_1 \cdot |\mathcal{V}_1|)$, and selecting top-$K_t$ indices takes $\mathcal{O}(N_1 \log K_t)$.
 % \end{enumerate}
 
-\section{Experimental Setup \& Evaluation Protocol}\label{sec:experiments}
+% \section{Experimental Setup \& Evaluation Protocol}\label{sec:experiments}
 
-\subsection{Datasets \& Benchmark Tasks}
-To rigorously evaluate Trajectory-Space Soft Ensembling (TSE) across diverse reasoning and generation modalities, we conduct experiments on four primary benchmark suites:
-\begin{itemize}[leftmargin=*]
-    \item \textbf{Mathematical Reasoning}: GSM8K and MATH, evaluating multi-step quantitative reasoning and symbolic problem-solving.
-    \item \textbf{Code Generation}: HumanEval and MBPP, measuring functional code correctness ($\text{Pass@1}$) and structural syntax adherence.
-    \item \textbf{Factual QA \& Commonsense}: MMLU and ARC-Challenge, benchmarking multi-domain knowledge retrieval and reasoning under zero-shot and few-shot settings.
-    \item \textbf{Open-Ended Generation}: AlpacaEval 2.0, measuring response fluency, coherence, and instruction-following using Length-Controlled Win Rate (LC-Win Rate).
-\end{itemize}
+% \subsection{Datasets \& Benchmark Tasks}
+% To rigorously evaluate Trajectory-Space Soft Ensembling (TSE) across diverse reasoning and generation modalities, we conduct experiments on four primary benchmark suites:
+% \begin{itemize}[leftmargin=*]
+%     \item \textbf{Mathematical Reasoning}: GSM8K and MATH, evaluating multi-step quantitative reasoning and symbolic problem-solving.
+%     \item \textbf{Code Generation}: HumanEval and MBPP, measuring functional code correctness ($\text{Pass@1}$) and structural syntax adherence.
+%     \item \textbf{Factual QA \& Commonsense}: MMLU and ARC-Challenge, benchmarking multi-domain knowledge retrieval and reasoning under zero-shot and few-shot settings.
+%     \item \textbf{Open-Ended Generation}: AlpacaEval 2.0, measuring response fluency, coherence, and instruction-following using Length-Controlled Win Rate (LC-Win Rate).
+% \end{itemize}
 
-\subsection{Baselines \& Model Configurations}
-We benchmark TSE against a wide spectrum of single-model and multi-model generation paradigms:
-\begin{enumerate}[leftmargin=*]
-    \item \textbf{Single-Model dLLMs}: Standalone discrete diffusion checkpoints operating via top-1 confidence-threshold unmasking (e.g., Dream, LLaDA).
-    \item \textbf{Homogeneous Ensembling}: Ensembles composed of identical model architectures sharing identical tokenization ($\mathcal{V}_1 = \mathcal{V}_M$), such as combining distinct instruction-tuned checkpoints of Dream or LLaDA.
-    \item \textbf{Heterogeneous Ensembling}: Ensembles spanning distinct model families with disjoint tokenizers ($\mathcal{V}_a \neq \mathcal{V}_m$), integrated via Cross-Tokenizer Canvas Alignment (CTCA) (e.g., LLaDA + Dream).
-    \item \textbf{Post-Hoc AR Baselines}: Minimum Bayes Risk (MBR) decoding and candidate re-ranking across $M$ generated candidates, serving as latency-equivalent offline selection baselines.
-\end{enumerate}
+% \subsection{Baselines \& Model Configurations}
+% We benchmark TSE against a wide spectrum of single-model and multi-model generation paradigms:
+% \begin{enumerate}[leftmargin=*]
+%     \item \textbf{Single-Model dLLMs}: Standalone discrete diffusion checkpoints operating via top-1 confidence-threshold unmasking (e.g., Dream, LLaDA).
+%     \item \textbf{Homogeneous Ensembling}: Ensembles composed of identical model architectures sharing identical tokenization ($\mathcal{V}_1 = \mathcal{V}_M$), such as combining distinct instruction-tuned checkpoints of Dream or LLaDA.
+%     \item \textbf{Heterogeneous Ensembling}: Ensembles spanning distinct model families with disjoint tokenizers ($\mathcal{V}_a \neq \mathcal{V}_m$), integrated via Cross-Tokenizer Canvas Alignment (CTCA) (e.g., LLaDA + Dream).
+%     \item \textbf{Post-Hoc AR Baselines}: Minimum Bayes Risk (MBR) decoding and candidate re-ranking across $M$ generated candidates, serving as latency-equivalent offline selection baselines.
+% \end{enumerate}
 
-\subsection{Evaluation Matrix Overview}
-Table~\ref{tab:eval_matrix} summarizes the experimental taxonomy, mapping evaluation benchmarks to their target capabilities, primary metrics, and model execution paradigms.
+% \subsection{Evaluation Matrix Overview}
+% Table~\ref{tab:eval_matrix} summarizes the experimental taxonomy, mapping evaluation benchmarks to their target capabilities, primary metrics, and model execution paradigms.
 
-\begin{table}[h]
-\centering
-\small
-\caption{Comprehensive evaluation protocol for TSE across task domains, primary metrics, and baseline configurations.}
-\label{tab:eval_matrix}
-\begin{tabular}{llll}
-\hline
-\textbf{Domain} & \textbf{Benchmark} & \textbf{Primary Metric} & \textbf{Model Configurations} \\ \hline
-Math Reasoning & GSM8K / MATH & Accuracy (\%) & Dream, LLaDA, TSE (Homo/Hetero) \\
-Code Generation & HumanEval / MBPP & Pass@1 (\%) & Dream, LLaDA, TSE (Homo/Hetero) \\
-Knowledge \& QA & MMLU / ARC-C & Accuracy (\%) & Dream, LLaDA, TSE (Homo/Hetero) \\
-Efficiency & Synthetic Prompts & Latency (s) / VRAM (GB) & Single dLLM vs. $M$-Model TSE \\ \hline
-\end{tabular}
+% \begin{table}[h]
+% \centering
+% \small
+% \caption{Comprehensive evaluation protocol for TSE across task domains, primary metrics, and baseline configurations.}
+% \label{tab:eval_matrix}
+% \begin{tabular}{llll}
+% \hline
+% \textbf{Domain} & \textbf{Benchmark} & \textbf{Primary Metric} & \textbf{Model Configurations} \\ \hline
+% Math Reasoning & GSM8K / MATH & Accuracy (\%) & Dream, LLaDA, TSE (Homo/Hetero) \\
+% Code Generation & HumanEval / MBPP & Pass@1 (\%) & Dream, LLaDA, TSE (Homo/Hetero) \\
+% Knowledge \& QA & MMLU / ARC-C & Accuracy (\%) & Dream, LLaDA, TSE (Homo/Hetero) \\
+% Efficiency & Synthetic Prompts & Latency (s) / VRAM (GB) & Single dLLM vs. $M$-Model TSE \\ \hline
+% \end{tabular}
+% \end{table}
+
+% \subsection{Ablation Studies}
+% We design four targeted ablation experiments to isolate individual system contributions:
+% \begin{enumerate}[leftmargin=*]
+%     \item \textbf{Impact of Weighting Strategy $\bm{w}(t)$}: Performance comparison between Uniform Static Blending (Eq.~\ref{eq:alpha_uniform}), Online Entropy Weighting (Eq.~\ref{eq:alpha_entropy}), and Per-Token Margin Scaling.
+%     \item \textbf{CTCA Component Breakdown}: Disentangling performance gains derived from Relative Anchor Vocabulary Transport ($T$) versus Canvas Overlap Mapping ($\mathbf{\Omega}$).
+%     \item \textbf{Effect of Consensus Gating}: Comparing direct top-$K_t$ fused probability commitment against Information-Theoretic $D_{\text{JS}}$ Consensus Scoring (Appendix~\ref{sec:appendix_consensus}).
+%     \item \textbf{Ensemble Capacity Scaling}: Analyzing performance gain vs. compute overhead as ensemble size scales across $M \in \{2, 3, 4, 5\}$.
+% \end{enumerate}
+
+
+\section{Benchmark Results}\label{sec:results}
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{Local and upstream results in percent. Settings rows give
+    maximum new tokens / diffusion steps / block size, followed by few-shot
+    count and batch size. Dream's upstream sampler uses the full generation
+    span. GSM8K uses flexible-extract exact match locally, and
+    HumanEval uses pass@1. Blue marks the highest local score per column,
+    and red marks the second-highest.
+    Dash entries indicate unavailable scores.}
+  \label{tab:local-results}
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    & GSM8K & HumanEval & \multicolumn{2}{c}{MATH500 (\(n=500\))} \\
+    \cmidrule(l){4-5}
+    Evaluation arm & \(n=1{,}319\) & \(n=164\)
+      & Corrected EM & Math-Verify \\
+    \midrule
+    \shortstack[l]{Local settings\\[-1pt]\footnotesize shots, batch}
+      & \shortstack{\(256/64/16\)\\[-1pt]\footnotesize 5, 16}
+      & \shortstack{\(768/384/768\)\\[-1pt]\footnotesize 0, 4}
+      & \multicolumn{2}{c}{\shortstack{\(512/256/512\)\\[-1pt]\footnotesize 0, 4}} \\
+    \midrule
+    LLaDA standalone        & \bestscore{67.70} & 18.29 & 16.0 & 19.8 \\
+    Dream standalone        & 62.70 & 26.83 & \secondscore{20.8} & 22.8 \\
+    CTCA projection (LLaDA) & 63.15 & \bestscore{35.98} & \bestscore{25.0} & \bestscore{32.4} \\
+    CTCA projection (Dream) & \secondscore{66.11} & \secondscore{31.71} & 18.8 & \secondscore{25.2} \\
+    CTCA union (LLaDA)      & 61.87 & Timeout & -- & -- \\
+    CTCA union (Dream)      & 61.87 & Timeout & -- & -- \\
+    \midrule
+    Upstream dLLM LLaDA    & 74.7 & 47.0 & -- & -- \\
+    \shortstack[l]{LLaDA settings\\[-1pt]\footnotesize shots, batch}
+      & \shortstack{\(512/512/512\)\\[-1pt]\footnotesize 5, 1}
+      & \shortstack{\(512/512/512\)\\[-1pt]\footnotesize 0, 1}
+      & \multicolumn{2}{c}{--} \\
+    \addlinespace
+    Upstream dLLM Dream    & 82.0 & 57.9 & -- & -- \\
+    \shortstack[l]{Dream settings\\[-1pt]\footnotesize shots, batch}
+      & \shortstack{\(256/256\)/--\\[-1pt]\footnotesize 0, 1}
+      & \shortstack{\(768/768\)/--\\[-1pt]\footnotesize 0, 1}
+      & \multicolumn{2}{c}{--} \\
+    \bottomrule
+  \end{tabular}
 \end{table}
 
-\subsection{Evaluation Metrics}
-Models are systematically evaluated across four metric dimensions:
-\begin{itemize}[leftmargin=*]
-    \item \textbf{Accuracy \& Task Success}: Accuracy (\%), Pass@1 rate, and LC-Win Rate (\%).
-    \item \textbf{Distributional Quality}: Generative perplexity (measured via external AR judge models) and Self-BLEU across generated trajectory rollouts.
-    \item \textbf{Trajectory Stability}: Step-wise token flip rate $\Delta(x_t, x_{t-1})$ and entropy decay profiles across $t = T \to 0$.
-    \item \textbf{Computational Efficiency}: Wall-clock inference latency (sec/sample), peak VRAM footprint (GB), and total FLOP overhead relative to single-model execution.
-\end{itemize}
 
-\subsection{Ablation Studies}
-We design four targeted ablation experiments to isolate individual system contributions:
-\begin{enumerate}[leftmargin=*]
-    \item \textbf{Impact of Weighting Strategy $\bm{w}(t)$}: Performance comparison between Uniform Static Blending (Eq.~\ref{eq:alpha_uniform}), Online Entropy Weighting (Eq.~\ref{eq:alpha_entropy}), and Per-Token Margin Scaling.
-    \item \textbf{CTCA Component Breakdown}: Disentangling performance gains derived from Relative Anchor Vocabulary Transport ($T$) versus Canvas Overlap Mapping ($\mathbf{\Omega}$).
-    \item \textbf{Effect of Consensus Gating}: Comparing direct top-$K_t$ fused probability commitment against Information-Theoretic $D_{\text{JS}}$ Consensus Scoring (Appendix~\ref{sec:appendix_consensus}).
-    \item \textbf{Ensemble Capacity Scaling}: Analyzing performance gain vs. compute overhead as ensemble size scales across $M \in \{2, 3, 4, 5\}$.
-\end{enumerate}
-
-
-\section{Expected Results, Discussion \& Conclusion}\label{sec:conclusion}
-
-\subsection{Expected Empirical Findings}
-Based on the variance-reduction properties established in Section~\ref{sec:theory}, we anticipate three core empirical results:
-\begin{enumerate}[leftmargin=*]
-    \item \textbf{Trajectory Failure Suppression}: TSE will achieve consistent accuracy gains over standalone dLLMs (LLaDA, Dream) and post-hoc re-ranking baselines across math (GSM8K, MATH) and code (HumanEval) benchmarks by preventing early-stage overconfident token commitments.
-    \item \textbf{High-Fidelity Heterogeneous Ensembling}: Heterogeneous ensembles integrated via Cross-Tokenizer Canvas Alignment (CTCA) will match or exceed single-tokenizer homogeneous ensembles, demonstrating that relative anchor space transport $T$ preserves logit distribution semantics without joint embedding re-training.
-    \item \textbf{Dynamic Uncertainty Mitigation}: Online Entropy-Driven Weighting ($w_m(t)$) will outperform static uniform blending by automatically attenuating individual model weights during localized trajectory collapse or distribution spikiness.
-\end{enumerate}
-
-\subsection{Computational Tradeoff Landscape}
-Table~\ref{tab:expected_tradeoffs} provides a structural comparison of the expected efficiency and performance characteristics across evaluated decoding paradigms.
-
-\begin{table}[h]
-\centering
-\small
-\setlength{\tabcolsep}{4pt} % Reduce cell padding horizontally
-\caption{Expected performance and resource tradeoffs across single-model and TSE decoding paradigms.}
-\label{tab:expected_tradeoffs}
-\begin{tabularx}{\textwidth}{Xcccc}
-\toprule
-\textbf{Paradigm} & \textbf{Accuracy} & \textbf{Latency} & \textbf{VRAM} & \textbf{Trajectory Blending} \\ \midrule
-Single-Model dLLM & Baseline & $1\times$ & $1\times$ & None \\
-TSE (Homogeneous) & High & $1\times$ & $M\times$ & Online Value-Space \\
-TSE (Hetero w/ CTCA) & Highest & $\approx 1.5\times$ & $M\times$ & Online Canvas Mapping \\ \bottomrule
-\end{tabularx}
-\end{table}
-
-\subsection{Conclusion \& Future Work}
-We have presented Trajectory-Space Soft Ensembling (TSE) and Cross-Tokenizer Canvas Alignment (CTCA), a unified online decoding paradigm designed for discrete diffusion language models (dLLMs). By conducting step-wise soft convex blending of probability distributions across $M$ model trajectories, TSE mitigates error propagation and mode collapse inherent to iterative discrete unmasking. CTCA further generalizes soft ensembling to heterogeneous architectural families with disjoint vocabularies. Future extensions will focus on fused CUDA kernel implementations for CTCA projection operators and expanding trajectory-space fusion to multimodal diffusion architectures.
+\section{Conclusion \& Future Work}\label{sec:conclusion}
+We have presented Trajectory-Space Soft Ensembling (TSE) and Cross-Tokenizer Canvas Alignment (CTCA), a unified online decoding paradigm designed for discrete diffusion language models (dLLMs). By conducting step-wise soft convex blending of probability distributions across $M$ model trajectories, TSE combines model predictions at each step while preserving the scheduled commitment count. CTCA further generalizes soft ensembling to heterogeneous architectural families with disjoint vocabularies. Future extensions will focus on fused CUDA kernel implementations for CTCA projection operators and expanding trajectory-space fusion to multimodal diffusion architectures.
 
 \bibliographystyle{apalike}
 \bibliography{ref}
@@ -430,46 +447,113 @@ We have presented Trajectory-Space Soft Ensembling (TSE) and Cross-Tokenizer Can
 
 \section{Heterogeneous Tokenizer Alignment via Cross-Tokenizer Canvas Alignment (CTCA)}\label{sec:appendix_tokenizer}
 
-When ensembling $M$ dLLMs with distinct tokenizers, direct value-space fusion fails due to vocabulary mismatches ($\mathcal{V}_m \neq \mathcal{V}_1$) and spatial canvas capacity mismatches ($N_m \neq N_1$). To resolve both mismatches without violating non-autoregressive state structures, Cross-Tokenizer Canvas Alignment (CTCA) combines semantic anchor space transformations with character-span spatial warping.
+In this appendix, \(a\) denotes the auxiliary model and \(m\) denotes the
+master with vocabulary \(V_m=\mathcal{V}_1\).
 
-\subsection{Relative Anchor Space Vocabulary Alignment}
-Rather than aligning embedding tables $E_a \in \mathbb{R}^{|\mathcal{V}_a| \times d_a}$ and $E_m \in \mathbb{R}^{|\mathcal{V}_m| \times d_m}$ directly via orthogonal rotations—which breaks down under dimension mismatches ($d_a \neq d_m$)—CTCA constructs a shared anchor coordinate system using lexical string matching.
+\subsection{Master canvas and auxiliary view}
 
-Let $K$ shared, non-special token strings be identified across normalized tokenizers, yielding paired embedding anchor matrices:
+The master keeps its native prompt followed by \(N\) masked generation
+slots. It owns every commitment and supplies the final decoding tokenizer.
+At each step, the auxiliary model receives its own chat-formatted prompt
+and a fresh view of the current master generation. CTCA decodes each
+contiguous run of committed master tokens and retokenizes that text in the
+auxiliary tokenizer. It represents each unresolved master slot by exactly
+one auxiliary mask. Thus committed runs can change the length of the
+auxiliary sequence while each unresolved position retains a corresponding
+mask on the auxiliary canvas.
+
+The master slots have logical coordinates \(J_j=[j,j+1)\), indexed from
+zero. For a committed run, CTCA obtains the master token boundaries from
+decoded prefix lengths. It maps auxiliary tokenizer character offsets back
+to these logical coordinates by piecewise interpolation within the master
+slots. Auxiliary masks inherit the unit intervals of their master slots.
+Prompt tokens provide context for the forward pass, while the overlap
+operator acts on the generation spans.
+
+\subsection{Spatial alignment of auxiliary probabilities}
+\label{sec:spatial}
+
+Both models produce logits in their native token space. CTCA aligns the
+logit index with the predicted token position using each model's convention,
+including Dream's preceding-position logits. It then applies a
+temperature-scaled softmax over assigned vocabulary IDs, with the mask ID
+excluded. Let \(P_a^{(i)}\) be the resulting auxiliary distribution at
+generation position \(i\), and let \(I_i\) be its logical span. The sparse
+overlap matrix and the spatially aligned row at master slot \(j\) are
 \begin{equation}
-A_a = E_a[I_a] \in \mathbb{R}^{K \times d_a}, \qquad A_m = E_m[I_m] \in \mathbb{R}^{K \times d_m}.
+  \Omega_{ij} = \frac{|I_i\cap J_j|}{|I_i|},
+  \qquad
+  Q_j(u)=\sum_i \Omega_{ij} P_a^{(i)}(u).
+  \label{eq:spatial}
 \end{equation}
+An auxiliary span of zero length contributes zero. For an unresolved slot,
+the corresponding auxiliary mask occupies the same interval. Equation
+\eqref{eq:spatial} gives \(Q_j\) on the master grid in the auxiliary
+vocabulary. CTCA normalizes after vocabulary transport.
 
-For any token $x$ in model $r \in \{a, m\}$, its relation to the $K$ anchor concepts is measured via similarity vector $s_r(x)$:
+\subsection{Vocabulary projection}
+\label{sec:vocab}
+
+CTCA assigns each auxiliary token's mass to one of three routes, in order.
+
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Exact decoded match.} Send all mass to a master token with
+  identical decoded text. Prefer a token with the same vocabulary spelling
+  when its decoded text agrees. Otherwise require a unique decoded match.
+  Direct matching uses usable non-special token strings and preserves
+  whitespace.
+  \item \textbf{Lossless multi-token match.} Consider auxiliary strings that
+  have no single-token decoded match. If the master tokenizer encodes the
+  string as \(L\ge 2\) usable non-special pieces whose decoded text exactly
+  reconstructs it, send the mass to the first master piece when the next
+  \(L-1\) master slots are all masked. This check uses the entire remaining
+  master generation span, including any later blocks. The mass supports
+  only the first piece at the current position. The sampler scores the
+  remaining positions independently.
+  \item \textbf{Relative-anchor fallback.} Distribute the remaining mass
+  over master tokens using the models' input embeddings. This includes
+  multi-token matches whose required right-hand slots are unavailable.
+\end{enumerate}
+
+The fallback pairs exact non-special vocabulary strings as anchors within
+the two embedding tables. For model \(r\) and token \(u\), let
+\(\widehat e_r(u)\) be its unit-normalized input embedding and
+\(\widehat a_{r,\ell}\) the unit-normalized embedding of the \(\ell\)-th
+anchor. Define
 \begin{equation}
-s_r(x)_k = \frac{\langle \hat{e}_r(x), \hat{a}_{r,k} \rangle}{\tau_{\text{anchor}}}, \qquad \phi_r(x) = \frac{\operatorname{softmax}(s_r(x))}{\|\operatorname{softmax}(s_r(x))\|_2},
+  h_r(u)_\ell=
+  \frac{\widehat e_r(u)^\top \widehat a_{r,\ell}}{\tau_{\mathrm{anchor}}},
+  \qquad
+  \phi_r(u)=
+  \frac{\operatorname{softmax}(h_r(u))}
+       {\|\operatorname{softmax}(h_r(u))\|_2}.
 \end{equation}
-where $\hat{e}_r(x)$ and $\hat{a}_{r,k}$ are $\ell_2$-normalized token and anchor vectors, and $\tau_{\text{anchor}} > 0$ is a temperature hyperparameter. The resulting vector $\phi_r(x) \in \mathbb{R}^K$ represents the token's \textit{relative-anchor profile}.
-
-We construct the auxiliary-to-master vocabulary transport matrix $T \in \mathbb{R}^{|\mathcal{V}_a| \times |\mathcal{V}_m|}$:
-\begin{equation}\label{eq:vocab_transport}
-T_{i,j} = \operatorname{softmax}_j \left( \frac{\phi_a(i)^\top \phi_m(j)}{\tau_{\text{projection}}} \right),
-\end{equation}
-where each row $T_{i,:}$ represents a categorical distribution over the master vocabulary. An auxiliary categorical probability vector $q_a \in \Delta^{|\mathcal{V}_a|-1}$ maps to the master vocabulary support via matrix product:
+The profiles share one coordinate per anchor even when the embedding
+dimensions differ. For auxiliary token \(u\), let \(C_k(u)\) be the
+top-\(k\) eligible master tokens by profile similarity. The sparse
+fallback distribution is
 \begin{equation}
-q_m = q_a T \in \Delta^{|\mathcal{V}_m|-1}.
+  R_u(v)=
+  \frac{\mathbf{1}_{v\in C_k(u)}
+  \exp(\phi_a(u)^\top\phi_m(v)/\tau_{\mathrm{projection}})}
+  {\sum_{w\in C_k(u)}
+  \exp(\phi_a(u)^\top\phi_m(w)/\tau_{\mathrm{projection}})}.
 \end{equation}
+CTCA can precompute and cache these indices and weights. This top-\(k\)
+truncates the fallback destinations of each auxiliary token. The
+auxiliary model's probability row is used in full.
 
-\subsection{Positional Canvas Overlap Matrix (\texorpdfstring{$\mathbf{\Omega}$}{\Omega})}
-The Canvas Master $M_1$ defines the generation grid over character length $L$. Auxiliary models execute forward passes on retokenized native grids.
-
-For auxiliary model $a$, token slot $i \in \{1, \dots, N_a\}$ occupies physical character span $I_{a,i} \subseteq [0, L]$. Master slot $j \in \{1, \dots, N_1\}$ occupies $I_{1,j} \subseteq [0, L]$. Spatial overlap is captured by stochastic matrix $\mathbf{\Omega} \in \mathbb{R}^{N_a \times N_1}$:
+Let \(T_j(u,v)\) denote the resulting transport at slot \(j\), either a
+point mass from one of the first two routes or \(R_u(v)\). The
+lossless multi-token route makes \(T_j\) depend on the current mask pattern.
+CTCA sums contributions landing on the same master ID and normalizes
+the row before fusion:
 \begin{equation}
-\mathbf{\Omega}[i, j] = \frac{|I_{a,i} \cap I_{1,j}|}{|I_{a,i}|}.
+  U_j(v)=\sum_{u}Q_j(u)T_j(u,v),\qquad
+  \widehat P_a^{(j)}(v)=\frac{U_j(v)}{\sum_{w\in V_m} U_j(w)}.
+  \label{eq:ctca_operator}
 \end{equation}
-
-\subsection{Full Canvas Projection Operator (\texorpdfstring{$\mathbf{\Phi}_{m \to 1}$}{\Phi})}
-Combining spatial warping ($\mathbf{\Omega}$) and semantic vocabulary transport ($T$), the total CTCA projection operator transforms auxiliary model $a$'s prediction matrix $P_a \in \mathbb{R}^{N_a \times |\mathcal{V}_a|}$ onto Master Canvas position $j \in \{1, \dots, N_1\}$:
-\begin{equation}\label{eq:ctca_operator}
-\hat{P}_{a \to 1}^{(j)} = \mathbf{\Phi}_{a \to 1}(P_a)^{(j)} = \sum_{i=1}^{N_a} \mathbf{\Omega}[i, j] \cdot \left( P_a^{(i)} T \right) \in \Delta^{|\mathcal{V}_1|-1}.
-\end{equation}
-In matrix form, $\hat{P}_{a \to 1} = \mathbf{\Omega}^T P_a T \in \mathbb{R}^{N_1 \times |\mathcal{V}_1|}$.
-
+An active slot with zero projected mass is an error.
 
 \section{Information-Theoretic Cross-Model Consensus Scoring}\label{sec:appendix_consensus}
 

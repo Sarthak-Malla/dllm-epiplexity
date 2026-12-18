@@ -11,7 +11,6 @@
 #SBATCH --nodes=1
 #SBATCH --partition=long
 #SBATCH --qos=gpu-12
-#SBATCH --exclude=gpu-12,gpu-37,gpu-56,gpu-62
 #SBATCH --gres=gpu:2
 #SBATCH --mem=128G
 #SBATCH --ntasks-per-node=1
