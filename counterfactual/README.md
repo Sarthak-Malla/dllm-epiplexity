@@ -44,3 +44,35 @@ python -m counterfactual.tests.diagnostic
 ```
 
 The optional input checks use cached datasets, the installed evaluation harness and archived sibling runs. Use `python -m counterfactual.tests.diagnostic --inputs` and `python -m counterfactual.tasks.humaneval` on this workspace. Job submission belongs to the user.
+
+## Standalone capability comparison
+
+The standalone launcher takes a full paired report as its argument. It runs A on both tasks and reuses the saved B reference. Each prompt must match by task, index, document ID and text hash. The attempt summary records the four joint correctness groups, directional headroom and E02 disagreements and intervention outcomes per group. The whole-answer oracle counts prompts either model solves. It does not bound token-level collaboration.
+
+From the worktree root, use `python -m counterfactual.experiments.standalone REPORT --check` for CPU input validation and `python -m counterfactual.analysis.complement ATTEMPT` to verify a completed attempt.
+
+## Commitment sensitivity
+
+See the [counterfactual methodology](/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/METHODOLOGY.md). The landscape launcher draws from both agreement and disagreement states using B-only eligibility. Run `python -m counterfactual.tests.landscape` for CPU fixtures and `python -m counterfactual.analysis.landscape first` or `full` to review completed cohorts.
+
+## Temporary conditioning
+
+The [methodology](/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/METHODOLOGY.md) also covers short-lived prompt notes. The exposure modules separate task construction, decoding, execution and paired analysis. From the worktree root, prepare local inputs once with `python -m counterfactual.tasks.exposure --build` and check them with `python -m counterfactual.tasks.exposure`. Run CPU fixtures with `python -m counterfactual.tests.exposure`. The [launcher](/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/slurm/exposure.sbatch) defaults to the first four questions per task.
+
+## Format and timing controls
+
+The structure modules depend on the local exposure inputs. Prepare the additional MBPP cohort once with `python -m counterfactual.tasks.structure --build`. Check it with `python -m counterfactual.tasks.structure` and run CPU fixtures with `python -m counterfactual.tests.structure`. The [structure launcher](/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/slurm/structure.sbatch) starts with four prompts per task. The optional CPU command `python -m counterfactual.analysis.arithmetic` locates operators in existing exposure results.
+
+## Cross-model block evaluation
+
+[Block compatibility](/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/METHODOLOGY.md) compares an auxiliary scorer with a self-scorer using identical B proposals. The historical diversity audit is `python -m counterfactual.analysis.compatibility`. New runs use `python -m counterfactual.analysis.collaboration first` or `full`.
+
+From the worktree root prepare local data with `python -m counterfactual.tasks.compatibility --build` after preparing the exposure and structure cohorts for exclusions. Omit the build flag to verify the frozen cohort. CPU fixtures run with `python -m counterfactual.tests.compatibility`. The [two-checkpoint launcher](/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/slurm/compatibility.sbatch) defaults to four prompts per task.
+
+## Dream and LLaDA transfer
+
+Use `python -m counterfactual.experiments.dream --check` to check both tokenizers and the frozen inputs on CPU. The [launcher](/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/slurm/dream.sbatch) defaults to 16 prompts per task. The receiver generates its own opening, takes one proposal from itself or the other model and resumes. Each intervention starts independently from the native trajectory. Analyze with `python -m counterfactual.analysis.transfer first` or `full`.
+
+## Repeated feedback
+
+The [feedback methodology](/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/FEEDBACK.md) specifies the shared input interface, training-only synthetic problems, 12 paired arms and compute accounting. The [two-checkpoint launcher](/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/slurm/feedback.sbatch) has fit and evaluation modes. Verify frozen inputs with `python -m counterfactual.tasks.feedback` and run CPU integration fixtures with `python -m counterfactual.tests.response`. The [analysis](/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/analysis/feedback.py) requires the exact fit attempt and verifies every evaluation shard against it.
