@@ -72,12 +72,22 @@ if [[ "${log_samples:-false}" == "true" ]]; then
     RESULT_PATH=".logs/${RUN_NAME}/results.json"
     eval_args+=(--log_samples)
 fi
+RESULT_PATH="${result_path_override:-${RESULT_PATH}}"
 eval_args+=(--output_path "${RESULT_PATH}")
+if [[ -n "${eval_samples_path:-}" ]]; then
+    eval_args+=(--samples "${eval_samples_path}")
+fi
+if [[ -n "${eval_seed:-}" ]]; then
+    eval_args+=(--seed "${eval_seed}")
+fi
 if [[ -n "${limit:-}" ]]; then
     eval_args+=(--limit "${limit}")
 fi
 python -m dllm.pipelines.tse.eval "${eval_args[@]}"
 
+if [[ "${log_eval_wandb:-true}" == "false" ]]; then
+    exit 0
+fi
 python scripts/tse/log_eval_to_wandb.py \
     --result-path "${RESULT_PATH}" \
     --project "${progress_wandb_project:-${WANDB_PROJECT:-dllm-ensemble}}" \

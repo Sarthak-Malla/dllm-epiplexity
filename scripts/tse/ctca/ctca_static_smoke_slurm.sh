@@ -115,6 +115,14 @@ else
     REBUILD_FLAG=--no-ctca-force-rebuild
 fi
 
+SPAN_ARGS=(--ctca-alignment "${ctca_alignment:-legacy}")
+for option in top_k max_length beam band threshold master_gap auxiliary_gap shift_penalty; do
+    setting="ctca_span_${option}"
+    if [[ -v "${setting}" ]]; then
+        SPAN_ARGS+=("--ctca-span-${option//_/-}" "${!setting}")
+    fi
+done
+
 python scripts/tse/smoke.py \
     --model-a "${model_a}" \
     --model-b "${model_b}" \
@@ -135,6 +143,7 @@ python scripts/tse/smoke.py \
     --remasking "${remasking}" \
     --top-k "${top_k}" \
     --ctca \
+    "${SPAN_ARGS[@]}" \
     --master-model "${master_model}" \
     --ctca-cache-dir "${ctca_cache_dir}" \
     --ctca-anchor-temperature "${ctca_anchor_temperature}" \
