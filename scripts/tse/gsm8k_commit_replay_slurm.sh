@@ -44,9 +44,13 @@ mkdir -p -- "$study" "$source_parent"
 ) 9>"$source_parent/.export-$revision.lock"
 [[ "$(<"$replay_source/.tse-source-revision")" == "$revision" ]]
 
-if [[ -f "$HOME/.zshrc" ]]; then source "$HOME/.zshrc"; fi
-source /apps/local/conda_init.sh
-conda activate dllm
+if [[ "${CONDA_PREFIX:-}" != "$HOME/.conda/envs/dllm" ]]; then
+    set +u
+    if [[ -f "$HOME/.zshrc" ]]; then source "$HOME/.zshrc"; fi
+    source /apps/local/conda_init.sh
+    conda activate dllm
+    set -u
+fi
 export PYTHONPATH="$replay_source/lm-evaluation-harness:$replay_source"
 export TOKENIZERS_PARALLELISM=false HF_DATASETS_OFFLINE=1
 cd -- "$replay_source"
