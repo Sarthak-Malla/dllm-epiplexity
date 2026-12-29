@@ -9,6 +9,7 @@ import os
 from collections.abc import Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
@@ -22,13 +23,62 @@ from dllm.pipelines.tse.ctca import (
     ModelCanvasView,
     build_model_canvas_view,
 )
+from dllm.pipelines.tse.ctca.native import (
+    CTCA_ALIGNMENTS,
+    NativeRows,
+    SpanSearchConfig,
+    paired_positions,
+    position_candidates,
+    region_boundaries,
+    validate_input,
+    validate_schedule,
+    validate_span_sampling,
+)
+from dllm.pipelines.tse.ctca.alignment import align_regions
+from dllm.pipelines.tse.ctca.candidates import discover_candidates
 from dllm.pipelines.tse.ctca.projection import projection_token_mask
+from dllm.pipelines.tse.ctca.span_fusion import fuse_spans
 
+from .divergence import entropy
 from .fusion import fuse_probabilities, logits_to_probabilities
 from .scoring import baseline_candidates, distribution_consensus, fused_confidence
 from .selection import commit_tokens, generation_mask, select_positions
 from .utils import forward_token_logits, initialize_canvas, timer
 from .weighting import pairwise_weights
+
+
+def _high_entropy_rows(probabilities, positions, batch_size, epsilon):
+    """Draw a 70–80% gate per example and step using the seeded PyTorch RNG."""
+    draws = torch.rand(batch_size, 2, device="cpu").tolist()
+    values = entropy(probabilities, epsilon)
+    samples = positions[:, 0].to(values.device)
+    chosen = torch.zeros_like(values, dtype=torch.bool)
+    for sample, (noise, rounding) in enumerate(draws):
+        rows = (samples == sample).nonzero(as_tuple=True)[0]
+        order = torch.argsort(values[rows], descending=True, stable=True)
+        # Stochastic rounding keeps the expected fraction at 75% even for tiny blocks.
+        count = math.floor(len(rows) * (0.70 + 0.10 * noise) + rounding)
+        chosen[rows[order[:count]]] = True
+    return chosen
+
+
+class _StablePredictions:
+    """Track consecutive fused winners at absolute positions within a batch."""
+
+    def __init__(self, canvas):
+        self.previous = torch.full_like(canvas, -1)
+        self.streak = torch.zeros_like(canvas)
+
+    def extra_commits(self, positions, tokens, scheduled):
+        index = tuple(positions.T)
+        self.streak[index] = torch.where(
+            self.previous[index] == tokens, self.streak[index] + 1, 1
+        )
+        self.previous[index] = tokens
+        # Scheduled slots are already committed and cannot be counted twice.
+        self.streak[tuple(scheduled.T)] = 0
+        extra = self.streak[index] >= 3
+        return positions[extra], tokens[extra]
 
 
 class CTCATSESampler:
@@ -57,11 +107,15 @@ class CTCATSESampler:
         master_cache_id: str | None = None,
         auxiliary_cache_id: str | None = None,
         fusion_device: str | None = None,
+        alignment: str = "legacy",
+        span_search: SpanSearchConfig = SpanSearchConfig(),
     ) -> None:
         if master_id not in {"a", "b"} or auxiliary_id not in {"a", "b"}:
             raise ValueError("master_id and auxiliary_id must be 'a' or 'b'")
         if master_id == auxiliary_id:
             raise ValueError("master_id and auxiliary_id must be different")
+        if alignment not in CTCA_ALIGNMENTS:
+            raise ValueError(f"Unknown CTCA alignment {alignment!r}")
 
         with timer("ctca.init.model_to_device"):
             self.master_model = master_model.to(master_device).eval()
@@ -77,6 +131,17 @@ class CTCATSESampler:
             tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         ] = []
         self._valid_token_id_masks: dict[tuple[int, int, str], torch.Tensor] = {}
+        self.fusion_device = torch.device(fusion_device or self.master_device)
+        self.alignment = alignment
+        self.span_search = span_search
+        self.ctca_projection_diagnostics = {}
+        if alignment != "legacy":
+            # Same-index controls share the native candidate pipeline.
+            if alignment == "c1":
+                self.span_search = replace(span_search, band=0, max_length=1)
+            elif alignment == "c2":
+                self.span_search = replace(span_search, band=0)
+            return
 
         master_embeddings = self.master_model.get_input_embeddings().weight.detach()
         auxiliary_embeddings = (
@@ -105,7 +170,6 @@ class CTCATSESampler:
                 min_anchors=min_anchors,
             )
         self._aligner_auxiliary_id = auxiliary_cache_id or auxiliary_id
-        self.fusion_device = torch.device(fusion_device or self.master_device)
         self.aligner.warm_projection_cache(self._aligner_auxiliary_id, self.fusion_device)
         self.ctca_projection_diagnostics = self.aligner.projection_diagnostics(
             self._aligner_auxiliary_id
@@ -171,6 +235,7 @@ class CTCATSESampler:
         projection_range: range,
         auxiliary_run_caches: Sequence[CanvasRunCache] | None = None,
         canvas_executor: Executor | None = None,
+        verify_runs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, list[ModelCanvasView]]:
         # Move one batch to the host before tokenizer work begins.
         cpu_canvas = canvas.cpu()
@@ -194,6 +259,8 @@ class CTCATSESampler:
                 model_mask_token_id=self.auxiliary_tokenizer.mask_token_id,
                 run_cache=run_cache,
                 master_range=projection_range,
+                verify_runs=verify_runs,
+                build_overlap=not verify_runs,
             )
 
         with timer("ctca.auxiliary_batch.build_views"):
@@ -217,6 +284,89 @@ class CTCATSESampler:
             ).to(self.auxiliary_device)
         return input_ids, attention_mask, views
 
+    def _forward_native_logits(
+        self, canvas, attention_mask, prompt_lens, auxiliary_prompts, max_new_tokens,
+        projection_range, auxiliary_run_caches, canvas_executor, *, verify_runs=False,
+    ):
+        with timer("ctca.forward.build_auxiliary_batch"):
+            auxiliary_ids, auxiliary_mask, views = self._build_auxiliary_batch(
+                canvas, prompt_lens, auxiliary_prompts, max_new_tokens, projection_range,
+                auxiliary_run_caches, canvas_executor, verify_runs=verify_runs,
+            )
+        if verify_runs:
+            validate_input(canvas, self.master_model, self.master_tokenizer)
+            validate_input(auxiliary_ids, self.auxiliary_model, self.auxiliary_tokenizer)
+        with timer("ctca.forward.master"):
+            master_logits = forward_token_logits(self.master_model, canvas, attention_mask)
+        with timer("ctca.forward.auxiliary"):
+            auxiliary_logits = forward_token_logits(
+                self.auxiliary_model, auxiliary_ids, auxiliary_mask
+            )
+        return master_logits, auxiliary_logits, views
+
+    @torch.no_grad()
+    def _forward_native_rows(
+        self,
+        canvas: torch.Tensor,
+        attention_mask: torch.Tensor,
+        prompt_lens: Sequence[int],
+        auxiliary_prompts: Sequence[torch.Tensor],
+        max_new_tokens: int,
+        *,
+        block: range,
+        search: SpanSearchConfig = SpanSearchConfig(),
+        temperature_master: float = 1.0,
+        temperature_auxiliary: float = 1.0,
+        fusion_device: torch.device | None = None,
+        auxiliary_run_caches: Sequence[CanvasRunCache] | None = None,
+        canvas_executor: Executor | None = None,
+    ) -> NativeRows:
+        """Gather full native distributions for proposed spans before any projection."""
+        if not (block.step == 1 and 0 <= block.start < block.stop <= max_new_tokens):
+            raise ValueError("Invalid active block")
+        if (canvas.ndim != 2 or canvas.shape != attention_mask.shape or not len(canvas)
+                or len(canvas) != len(prompt_lens) or len(canvas) != len(auxiliary_prompts)
+                or any(p < 0 or p + max_new_tokens > canvas.shape[1] for p in prompt_lens)):
+            raise ValueError("Invalid canvas or prompt dimensions")
+        for temperature in (temperature_master, temperature_auxiliary):
+            if not math.isfinite(temperature) or temperature <= 0:
+                raise ValueError("Native temperatures must be finite and positive")
+        device = fusion_device or self.fusion_device
+        master_logits, auxiliary_logits, views = self._forward_native_logits(
+            canvas, attention_mask, prompt_lens, auxiliary_prompts, max_new_tokens,
+            block, auxiliary_run_caches, canvas_executor, verify_runs=True,
+        )
+        masks = generation_mask(
+            canvas, prompt_lens, range(max_new_tokens), self.master_tokenizer.mask_token_id
+        )
+        master_pos, auxiliary_pos, regions = paired_positions(
+            views, prompt_lens, masks, self.auxiliary_tokenizer.mask_token_id, block
+        )
+        master = self._model_probabilities(
+            master_logits[tuple(master_pos.T)].to(device), self.master_tokenizer, temperature_master
+        )
+        indices = auxiliary_pos.to(auxiliary_logits.device)
+        logits = auxiliary_logits[tuple(indices.T)].to(device)
+        allowed = self._valid_token_id_mask(self.auxiliary_tokenizer, logits.shape[-1], device)
+        invalid = (~torch.isfinite(logits.float() / temperature_auxiliary) & allowed).any(dim=1)
+        # A zero row has no candidate support. Never turn malformed evidence into a vote.
+        logits[invalid] = 0
+        auxiliary = self._model_probabilities(
+            logits, self.auxiliary_tokenizer, temperature_auxiliary
+        )
+        auxiliary[invalid] = 0
+        return NativeRows(
+            master, auxiliary,
+            position_candidates(master, self.master_tokenizer.all_special_ids, search.top_k),
+            position_candidates(auxiliary, self.auxiliary_tokenizer.all_special_ids, search.top_k),
+            master_pos, auxiliary_pos, regions,
+            tuple(invalid.nonzero().flatten().tolist()),
+            region_boundaries(
+                canvas, prompt_lens, max_new_tokens, views, regions,
+                self.master_tokenizer.mask_token_id, self.auxiliary_tokenizer.mask_token_id,
+            ),
+        )
+
     @torch.no_grad()
     @timer()
     def _forward_aligned_probabilities(
@@ -238,24 +388,10 @@ class CTCATSESampler:
         focused_trace: tuple[int, dict[str, torch.Tensor]] | None = None,
         trace_distributions: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        with timer("ctca.forward.master"):
-            master_logits = forward_token_logits(
-                self.master_model, canvas, attention_mask
-            )
-        with timer("ctca.forward.build_auxiliary_batch"):
-            auxiliary_ids, auxiliary_mask, views = self._build_auxiliary_batch(
-                canvas,
-                prompt_lens,
-                auxiliary_prompts,
-                max_new_tokens,
-                projection_range,
-                auxiliary_run_caches=auxiliary_run_caches,
-                canvas_executor=canvas_executor,
-            )
-        with timer("ctca.forward.auxiliary"):
-            auxiliary_logits = forward_token_logits(
-                self.auxiliary_model, auxiliary_ids, auxiliary_mask
-            )
+        master_logits, auxiliary_logits, views = self._forward_native_logits(
+            canvas, attention_mask, prompt_lens, auxiliary_prompts, max_new_tokens,
+            projection_range, auxiliary_run_caches, canvas_executor,
+        )
 
         with timer("ctca.forward.master_probabilities"):
             active_mask = generation_mask(
@@ -369,6 +505,7 @@ class CTCATSESampler:
         weighting_mode: str = "static",
         weight_temperature: float = 1.0,
         normalize_entropy: bool = True,
+        ctca_experiment: str = "original",
         trace_callback: Callable[[str, dict], None] | None = None,
         trace_sample_index: int | None = None,
         trace_distributions: bool = False,
@@ -389,6 +526,19 @@ class CTCATSESampler:
             raise ValueError(
                 "weighting_mode must be 'static', 'online_entropy', "
                 "or 'per_token_margin'"
+            )
+        span_mode = self.alignment != "legacy"
+        if ctca_experiment not in {"original", "stable3", "entropy"}:
+            raise ValueError(f"Unknown CTCA experiment: {ctca_experiment}")
+        if ctca_experiment != "original" and (
+            span_mode or selection_mode != "tse" or weighting_mode != "static"
+        ):
+            raise ValueError("CTCA experiments require legacy static TSE projection")
+        if span_mode:
+            validate_span_sampling(
+                selection_mode=selection_mode, weighting_mode=weighting_mode,
+                temperature=temperature, remasking=remasking, stochastic_transfer=stochastic_transfer,
+                capture_logits=capture_logits, trace_distributions=trace_distributions, alpha=alpha,
             )
         if trace_sample_index is not None and (
             trace_callback is None
@@ -454,120 +604,176 @@ class CTCATSESampler:
             if canvas_worker_count > 1
             else nullcontext()
         )
+        stable = _StablePredictions(canvas) if ctca_experiment == "stable3" else None
+        self.last_entropy_metrics = {}
+        if ctca_experiment == "entropy":
+            gated = torch.zeros_like(canvas, dtype=torch.bool)
+            gated_commits = canvas.new_zeros(())
+            total_commits = 0
+        self.last_steps = 0
+        self.last_extra_commits = 0
         all_slots = range(max_new_tokens)
         with executor_context as canvas_executor:
             for block_index, start in enumerate(range(0, max_new_tokens, block_size)):
                 block = range(start, min(start + block_size, max_new_tokens))
                 with timer("ctca.sample.transfer_schedule"):
+                    eligible = generation_mask(canvas, prompt_lens, block, mask_id)
                     transfer_counts = get_num_transfer_tokens(
-                        generation_mask(canvas, prompt_lens, block, mask_id),
+                        eligible,
                         steps_per_block,
                         self.scheduler,
                         stochastic=stochastic_transfer,
                     )
+                    # The scheduler compacts empty steps and pads shorter batch items.
+                    if transfer_counts.shape[1] > steps_per_block:
+                        raise ValueError("Transfer schedule exceeds the block step budget")
+                    validate_schedule(transfer_counts, eligible.sum(dim=1))
                 projection_range = all_slots if weighting_mode == "online_entropy" else block
 
                 for step_index, counts in enumerate(transfer_counts.unbind(dim=1)):
-                    projection_trace = {} if trace_sample_index is not None else None
-                    master_probabilities, auxiliary_probabilities, active_positions = (
-                        self._forward_aligned_probabilities(
-                            canvas,
-                            attention_mask,
-                            prompt_lens,
-                            auxiliary_prompts,
-                            max_new_tokens,
-                            auxiliary_run_caches=auxiliary_run_caches,
-                            canvas_executor=canvas_executor,
-                            projection_range=projection_range,
+                    if stable is not None:
+                        remaining = generation_mask(canvas, prompt_lens, block, mask_id).sum(1)
+                        if not remaining.any():
+                            break
+                        counts = torch.minimum(counts, remaining.to(counts.device))
+                    self.last_steps += 1
+                    projection_trace = None
+                    if span_mode:
+                        rows = self._forward_native_rows(
+                            canvas, attention_mask, prompt_lens, auxiliary_prompts, max_new_tokens,
+                            block=block, search=self.span_search,
                             temperature_master=temperature_master,
                             temperature_auxiliary=temperature_auxiliary,
-                            fusion_device=target_device,
-                            trace_callback=full_trace_callback,
-                            trace_step=(block_index, step_index),
-                            focused_trace=(
-                                (trace_sample_index, projection_trace)
-                                if projection_trace is not None
-                                else None
-                            ),
-                            trace_distributions=trace_distributions,
+                            fusion_device=target_device, auxiliary_run_caches=auxiliary_run_caches,
+                            canvas_executor=canvas_executor,
                         )
-                    )
-                    if capture_logits:
-                        self.last_aligned_probabilities.append(
-                            (
-                                active_positions.cpu(),
-                                master_probabilities.detach().cpu(),
-                                auxiliary_probabilities.detach().cpu(),
+                        active_positions = rows.master_positions
+                        with timer("ctca.span.discover"):
+                            candidates = discover_candidates(
+                                rows, self.master_tokenizer, self.auxiliary_tokenizer, self.span_search
+                            )
+                        with timer("ctca.span.align"):
+                            alignments = align_regions(
+                                candidates, self.span_search, greedy=self.alignment in {"c1", "c2"},
+                            )
+                        with timer("ctca.span.fuse"):
+                            fused, evidence = fuse_spans(
+                                rows, alignments, 1 - master_static_weight,
+                                coverage_weighted=self.alignment == "c4",
+                            )
+                            scores, predicted_tokens = fused_confidence(fused, begin_suppress_tokens)
+                    else:
+                        projection_trace = {} if trace_sample_index is not None else None
+                        master_probabilities, auxiliary_probabilities, active_positions = (
+                            self._forward_aligned_probabilities(
+                                canvas,
+                                attention_mask,
+                                prompt_lens,
+                                auxiliary_prompts,
+                                max_new_tokens,
+                                auxiliary_run_caches=auxiliary_run_caches,
+                                canvas_executor=canvas_executor,
+                                projection_range=projection_range,
+                                temperature_master=temperature_master,
+                                temperature_auxiliary=temperature_auxiliary,
+                                fusion_device=target_device,
+                                trace_callback=full_trace_callback,
+                                trace_step=(block_index, step_index),
+                                focused_trace=(
+                                    (trace_sample_index, projection_trace)
+                                    if projection_trace is not None
+                                    else None
+                                ),
+                                trace_distributions=trace_distributions,
                             )
                         )
+                        if capture_logits:
+                            self.last_aligned_probabilities.append(
+                                (
+                                    active_positions.cpu(),
+                                    master_probabilities.detach().cpu(),
+                                    auxiliary_probabilities.detach().cpu(),
+                                )
+                            )
 
-                    with timer("ctca.sample.score_candidates"):
-                        if selection_mode == "tse":
-                            weights_master = pairwise_weights(
-                                master_probabilities,
-                                auxiliary_probabilities,
-                                mode=weighting_mode,
-                                alpha=master_static_weight,
-                                weight_temperature=weight_temperature,
-                                epsilon=epsilon,
-                                normalize_entropy=normalize_entropy,
-                            )
-                            fused = fuse_probabilities(
-                                master_probabilities, auxiliary_probabilities, weights_master
-                            )
-                            scores, predicted_tokens = fused_confidence(
-                                fused, begin_suppress_tokens
-                            )
-                            if full_trace_callback is not None:
-                                consensus = distribution_consensus(
-                                    scores,
+                        with timer("ctca.sample.score_candidates"):
+                            if selection_mode == "tse":
+                                weights_master = pairwise_weights(
                                     master_probabilities,
                                     auxiliary_probabilities,
-                                    weights_master,
-                                    epsilon,
+                                    mode=weighting_mode,
+                                    alpha=master_static_weight,
+                                    weight_temperature=weight_temperature,
+                                    epsilon=epsilon,
+                                    normalize_entropy=normalize_entropy,
                                 )
-                        else:
-                            selected_probabilities = (
-                                master_probabilities
-                                if baseline_model == self.master_id
-                                else auxiliary_probabilities
-                            )
-                            scores, predicted_tokens = baseline_candidates(
-                                selected_probabilities,
-                                temperature,
-                                remasking,
-                                begin_suppress_tokens,
-                            )
+                                if ctca_experiment == "entropy":
+                                    high = _high_entropy_rows(
+                                        master_probabilities, active_positions, len(prompts), epsilon
+                                    )
+                                    weights_master = weights_master.masked_fill(~high, 1.0)
+                                    fused = master_probabilities.clone()
+                                    fused[high] = fuse_probabilities(
+                                        master_probabilities[high], auxiliary_probabilities[high],
+                                        weights_master[high],
+                                    )
+                                else:
+                                    fused = fuse_probabilities(
+                                        master_probabilities, auxiliary_probabilities, weights_master
+                                    )
+                                scores, predicted_tokens = fused_confidence(
+                                    fused, begin_suppress_tokens
+                                )
+                                if full_trace_callback is not None:
+                                    consensus = distribution_consensus(
+                                        scores,
+                                        master_probabilities,
+                                        auxiliary_probabilities,
+                                        weights_master,
+                                        epsilon,
+                                    )
+                            else:
+                                selected_probabilities = (
+                                    master_probabilities
+                                    if baseline_model == self.master_id
+                                    else auxiliary_probabilities
+                                )
+                                scores, predicted_tokens = baseline_candidates(
+                                    selected_probabilities,
+                                    temperature,
+                                    remasking,
+                                    begin_suppress_tokens,
+                                )
 
-                    if full_trace_callback is not None:
-                        full_trace_callback(
-                            "fusion",
-                            {
-                                "step": (block_index, step_index),
-                                "active_positions": active_positions.detach().cpu(),
-                                "predicted_tokens": predicted_tokens.detach().cpu(),
-                                "scores": scores.detach().cpu(),
-                                "consensus_scores": (
-                                    consensus.detach().cpu()
-                                    if selection_mode == "tse"
-                                    else None
-                                ),
-                                "master_probabilities": master_probabilities.detach().cpu(),
-                                "auxiliary_probabilities": (
-                                    auxiliary_probabilities.detach().cpu()
-                                ),
-                                "fused_probabilities": (
-                                    fused.detach().cpu()
-                                    if selection_mode == "tse"
-                                    else None
-                                ),
-                                "weights_a": (
-                                    weights_master.detach().cpu()
-                                    if selection_mode == "tse"
-                                    else None
-                                ),
-                            },
-                        )
+                        if full_trace_callback is not None:
+                            full_trace_callback(
+                                "fusion",
+                                {
+                                    "step": (block_index, step_index),
+                                    "active_positions": active_positions.detach().cpu(),
+                                    "predicted_tokens": predicted_tokens.detach().cpu(),
+                                    "scores": scores.detach().cpu(),
+                                    "consensus_scores": (
+                                        consensus.detach().cpu()
+                                        if selection_mode == "tse"
+                                        else None
+                                    ),
+                                    "master_probabilities": master_probabilities.detach().cpu(),
+                                    "auxiliary_probabilities": (
+                                        auxiliary_probabilities.detach().cpu()
+                                    ),
+                                    "fused_probabilities": (
+                                        fused.detach().cpu()
+                                        if selection_mode == "tse"
+                                        else None
+                                    ),
+                                    "weights_a": (
+                                        weights_master.detach().cpu()
+                                        if selection_mode == "tse"
+                                        else None
+                                    ),
+                                },
+                            )
 
                     with timer("ctca.sample.select_and_commit"):
                         in_block = generation_mask(canvas, prompt_lens, block, mask_id)[
@@ -579,7 +785,35 @@ class CTCATSESampler:
                             active_positions[in_block],
                             counts,
                         )
+                        if ctca_experiment == "entropy":
+                            # Refresh every active slot before looking up this step's winners.
+                            gated[tuple(active_positions.T)] = high.to(canvas.device)
+                            gated_commits += gated[tuple(selected_positions.T)].sum()
+                            total_commits += len(selected_tokens)
+                        if stable is not None:
+                            extra_positions, extra_tokens = stable.extra_commits(
+                                active_positions, predicted_tokens.to(self.master_device),
+                                selected_positions,
+                            )
+                            self.last_extra_commits += len(extra_tokens)
+                            selected_positions = torch.cat((selected_positions, extra_positions))
+                            selected_tokens = torch.cat((selected_tokens, extra_tokens))
                         canvas = commit_tokens(canvas, selected_positions, selected_tokens)
+                    if span_mode and trace_callback is not None:
+                        master_scores, master_tokens = fused_confidence(
+                            rows.master, begin_suppress_tokens
+                        )
+                        master_positions, master_commits = select_positions(
+                            master_scores.to(self.master_device), master_tokens.to(self.master_device),
+                            active_positions, counts,
+                        )
+                        _emit_span_trace(
+                            trace_callback, trace_sample_index, block_index, step_index,
+                            prompt_lens, rows, candidates, alignments, evidence,
+                            counts, selected_positions, selected_tokens,
+                            master_positions, master_commits, master_tokens, predicted_tokens,
+                            master_scores, scores,
+                        )
                     if projection_trace is not None:
                         traced_rows = projection_trace["rows"]
                         sample_commits = selected_positions[:, 0] == trace_sample_index
@@ -658,7 +892,79 @@ class CTCATSESampler:
                             },
                         )
 
+        if ctca_experiment == "entropy":
+            count = gated_commits.item()
+            self.last_entropy_metrics = {
+                "entropy_gated_commits": count,
+                "total_commits": total_commits,
+                "entropy_gated_commit_pct": 100 * count / total_commits,
+            }
         return canvas
+
+
+def _emit_span_trace(
+    callback, sample_index, block, step, prompt_lens, rows, candidates, alignments,
+    evidence, counts, positions, tokens,
+    master_positions, master_commits, master_tokens, fused_tokens,
+    master_scores, fused_scores,
+):
+    active = rows.master_positions.tolist()
+    invalid = set(rows.invalid_auxiliary_rows)
+    selected = list(zip(positions.tolist(), tokens.tolist()))
+    selected_master = list(zip(master_positions.tolist(), master_commits.tolist()))
+    changed = (master_tokens != fused_tokens).tolist()
+    master_scores = master_scores.tolist()
+    fused_scores = fused_scores.tolist()
+    decisions = {(item.region.rows.start, item.edge.master_start): item for item in evidence}
+    for sample in range(len(prompt_lens)) if sample_index is None else (sample_index,):
+        prompt = prompt_lens[sample]
+        regions = []
+        for candidate, (region, alignment) in zip(candidates, alignments):
+            if region.sample != sample:
+                continue
+            matches = []
+            gaps = []
+            for move in alignment.steps:
+                if move.match is None:
+                    gaps.append({"start": move.start, "end": move.end})
+                    continue
+                edge = move.match.edge
+                diagnostic = decisions[region.rows.start, edge.master_start]
+                matches.append({
+                    "start": move.start, "end": move.end,
+                    "texts": [match.text.decode("utf-8") for match in edge.matches],
+                    "master_coverage": diagnostic.master_coverage,
+                    "auxiliary_coverage": diagnostic.auxiliary_coverage,
+                    "auxiliary_weight": diagnostic.auxiliary_weight,
+                    "reason": diagnostic.reason,
+                })
+            regions.append({
+                "master_start": region.master_start, "auxiliary_start": region.auxiliary_start,
+                "matches": matches, "gaps": gaps, "ambiguous": alignment.ambiguous,
+                "fallback_reason": alignment.fallback_reason,
+                "candidate_edges": len(candidate.edges),
+                "length_rejections": candidate.length_rejections,
+            })
+        callback("span_commit", {
+            "sample": sample, "block": block, "step_in_block": step,
+            "scheduled": int(counts[sample]),
+            "active_positions": [column - prompt for batch, column in active if batch == sample],
+            "master_scores": [score for (batch, _), score in zip(active, master_scores) if batch == sample],
+            "fused_scores": [score for (batch, _), score in zip(active, fused_scores) if batch == sample],
+            "changed_top1_positions": [
+                column - prompt for (batch, column), differs in zip(active, changed)
+                if batch == sample and differs
+            ],
+            "invalid_auxiliary_positions": [
+                column - prompt for row, (batch, column) in enumerate(active)
+                if batch == sample and row in invalid
+            ],
+            "regions": regions,
+            "commits": [{"position": column - prompt, "token_id": token}
+                        for (batch, column), token in selected if batch == sample],
+            "master_only_commits": [{"position": column - prompt, "token_id": token}
+                                    for (batch, column), token in selected_master if batch == sample],
+        })
 
 
 def _checkpoint_cache_id(model: torch.nn.Module, checkpoint: str | None) -> str | None:

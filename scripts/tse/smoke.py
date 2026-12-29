@@ -11,12 +11,15 @@ decoded trace of every canvas, model prediction, alignment, and fusion step.
 """
 
 import argparse
+import json
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
 import torch
 
 import dllm
+from dllm.pipelines.tse.ctca.native import CTCA_ALIGNMENTS, SpanSearchConfig, validate_span_sampling
 
 
 DEFAULT_QUESTION = (
@@ -71,6 +74,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--weight-temperature", type=float, default=1.0)
     parser.add_argument("--ctca", action="store_true")
+    parser.add_argument("--ctca-alignment", choices=CTCA_ALIGNMENTS, default="legacy")
+    for field in fields(SpanSearchConfig):
+        option = "--ctca-span-" + field.name.replace("_", "-")
+        parser.add_argument(option, type=type(field.default), default=field.default)
     parser.add_argument("--master-model", choices=("a", "b"), default="a")
     parser.add_argument("--ctca-cache-dir", default=".cache/ctca")
     parser.add_argument(
@@ -336,6 +343,11 @@ def make_ctca_trace_logger(
     return log
 
 
+def print_span_trace(event: str, payload: dict) -> None:
+    if event == "span_commit":
+        print(json.dumps({"event": event, **payload}, ensure_ascii=False))
+
+
 def main() -> None:
     args = parse_args()
     print_import_summary()
@@ -344,6 +356,13 @@ def main() -> None:
 
     print_device_summary()
 
+    span_mode = args.ctca_alignment != "legacy"
+    if span_mode:
+        validate_span_sampling(
+            selection_mode=args.selection_mode, weighting_mode=args.weighting_mode,
+            temperature=args.temperature, remasking=args.remasking, stochastic_transfer=False,
+            capture_logits=False, alpha=args.alpha,
+        )
     config = TSEConfig(
         model_a_path=args.model_a,
         model_b_path=args.model_b,
@@ -355,9 +374,13 @@ def main() -> None:
         block_size=args.block_size,
         temperature=args.temperature,
         remasking=args.remasking,
-        capture_logits=True,
+        capture_logits=not span_mode,
+        weighting_mode=args.weighting_mode,
+        alpha=args.alpha,
         fusion_device=args.fusion_device or args.model_a_device,
         ctca_enabled=args.ctca,
+        ctca_alignment=args.ctca_alignment,
+        ctca_span_search=SpanSearchConfig.from_options(vars(args)),
         master_model=args.master_model,
         ctca_cache_dir=args.ctca_cache_dir,
         ctca_force_rebuild=args.ctca_force_rebuild,
@@ -412,7 +435,9 @@ def main() -> None:
     print("Prompt IDs:", prompt_ids.tolist())
 
     sampler = build_tse_sampler(config, models)
-    if args.ctca:
+    if span_mode:
+        print(f"SA-CTCA {sampler.alignment} {sampler.span_search}")
+    elif args.ctca:
         print("\nCTCA relative-anchor projection diagnostics:")
         for key, value in sampler.ctca_projection_diagnostics.items():
             print(f"  {key}: {value}")
@@ -421,7 +446,9 @@ def main() -> None:
         if auxiliary_prompt_ids is not None
         else {}
     )
-    if args.ctca:
+    if span_mode:
+        sampler_inputs["trace_callback"] = print_span_trace
+    elif args.ctca:
         sampler_inputs["trace_callback"] = make_ctca_trace_logger(
             args.master_model,
             auxiliary_name,
@@ -437,7 +464,7 @@ def main() -> None:
         block_size=config.block_size,
         temperature=config.temperature,
         remasking=config.remasking,
-        capture_logits=True,
+        capture_logits=config.capture_logits,
         baseline_model=args.baseline_model,
         selection_mode=args.selection_mode,
         alpha=args.alpha,
@@ -451,10 +478,10 @@ def main() -> None:
     print("Baseline commit model:", args.baseline_model)
     print("Selection mode:", args.selection_mode)
     print("Weighting mode:", args.weighting_mode)
-    if args.ctca:
+    if args.ctca and not span_mode:
         aligned = getattr(sampler, "last_aligned_probabilities")
         print("Captured aligned steps:", len(aligned))
-    else:
+    elif not args.ctca:
         paired_logits = getattr(sampler, "last_paired_logits")
         print("Captured forward steps:", len(paired_logits))
         if paired_logits:

@@ -740,3 +740,84 @@ def test_startup_rebuilds_projection_unless_disk_reuse_is_requested(
         assert len(list(cache_dir.glob("decoded_relative_sparse_topk_v42_*.pt"))) == 1
     else:
         assert not cache_dir.exists()
+
+
+def test_entropy_gate_ranks_per_sample_and_rounds_stochastically(monkeypatch):
+    draws = torch.tensor([[.1, .7], [.9, .1]])
+    monkeypatch.setattr(torch, "rand", lambda *args, **kwargs: draws)
+    probabilities = torch.tensor([[p, 1-p] for p in [1., .8, .6, .5, .9, .95, .99]])
+    positions = torch.tensor([[0, i] for i in range(5)] + [[1, 2], [1, 3]])
+    chosen = ctca_sampler_module._high_entropy_rows(probabilities, positions, 2, 1e-9)
+    assert chosen.tolist() == [False, True, True, True, True, True, False]
+
+
+def test_entropy_gate_noise_is_seeded_and_centered():
+    positions = torch.cartesian_prod(torch.arange(64), torch.arange(100))
+    probabilities = torch.full((len(positions), 2), 0.5)
+
+    def counts():
+        chosen = ctca_sampler_module._high_entropy_rows(probabilities, positions, 64, 1e-9)
+        return chosen.reshape(64, 100).sum(1)
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1234)
+        first = counts()
+        assert not torch.equal(first, counts())
+        torch.manual_seed(1234)
+        assert torch.equal(first, counts())
+    assert 70 <= first.min() < first.max() <= 80
+    assert abs(first.float().mean() - 75) < 1
+
+
+def test_streak_resets_on_change_and_excludes_scheduled_positions():
+    tracker = ctca_sampler_module._StablePredictions(torch.zeros(2, 5, dtype=torch.long))
+    positions = torch.tensor([[0, 2], [0, 3], [1, 2]])
+    tokens = torch.tensor([1, 2, 3])
+    for step in range(2):
+        assert not len(tracker.extra_commits(positions, tokens, positions[:0])[0])
+    tokens[2] = 1
+    extra, winners = tracker.extra_commits(positions, tokens, positions[:1])
+    assert extra.tolist() == [[0, 3]]
+    assert winners.tolist() == [2]
+    assert tracker.streak[1, 2] == 1
+
+
+@pytest.mark.parametrize("experiment", ["entropy", "stable3", "original"])
+def test_ctca_separate_experiments(experiment):
+    master = CharacterTokenizer(["a", "b", "c"], "[MASK]", "[PAD]")
+    partner = CharacterTokenizer(["a", "b", "c", "d"], "<mask>", "<pad>")
+    sampler = CTCATSESampler(
+        FixedMaskedModel(len(master.get_vocab())), FixedMaskedModel(len(partner.get_vocab())),
+        master, partner, "cpu", "cpu", master_id="a", auxiliary_id="b",
+        cache_dir=None, num_anchors=3, min_anchors=3,
+    )
+    events = []
+    prompts = [torch.tensor([0]), torch.tensor([0, 1])]
+    result = sampler.sample(
+        prompts, auxiliary_inputs=prompts, max_new_tokens=8, steps=8, block_size=4,
+        ctca_experiment=experiment,
+        trace_callback=lambda event, data: events.append(data) if event == "fusion" else None,
+    )
+    assert not (result == master.mask_token_id).any()
+    assert len(events) == sampler.last_steps == (6 if experiment == "stable3" else 8)
+    assert sampler.last_extra_commits == (4 if experiment == "stable3" else 0)
+    first = events[0]
+    bypass = first["weights_a"] == 1
+    if experiment == "entropy":
+        assert (bypass.reshape(2, 4).sum(1) <= 2).all()
+        # This schedule commits the top scoring row per example each step.
+        gated = 0
+        for event in events:
+            for sample in range(2):
+                rows = event["active_positions"][:, 0] == sample
+                winner = event["scores"][rows].argmax()
+                gated += int(event["weights_a"][rows][winner] == 0.5)
+        assert sampler.last_entropy_metrics == {
+            "entropy_gated_commits": gated,
+            "total_commits": 16,
+            "entropy_gated_commit_pct": 100 * gated / 16,
+        }
+    else:
+        assert sampler.last_entropy_metrics == {}
+        assert not bypass.any()
+    assert torch.equal(first["fused_probabilities"][bypass], first["master_probabilities"][bypass])

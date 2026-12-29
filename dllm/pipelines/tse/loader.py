@@ -13,6 +13,7 @@ from dllm.utils.models import get_model, get_tokenizer
 
 from .ctca.canvas import encode_with_offsets
 from .ctca_sampler import CTCATSESampler
+from .ctca.native import CTCA_ALIGNMENTS, validate_span_sampling
 from .ctca_union_sampler import CTCAUnionSampler
 from .models import TSEConfig
 from .sampler import TSESampler
@@ -88,7 +89,9 @@ def load_tse_models(config: TSEConfig) -> TSEModels:
         tokenizer_a,
         tokenizer_b,
         ctca_enabled=config.ctca_enabled,
-        require_projection=config.ctca_commitment_mode == "projection",
+        require_projection=(
+            config.ctca_commitment_mode == "projection" and config.ctca_alignment == "legacy"
+        ),
     )
     return TSEModels(
         model_a=model_a,
@@ -100,6 +103,7 @@ def load_tse_models(config: TSEConfig) -> TSEModels:
 
 def load_tse_baseline(config: TSEConfig) -> TSESampler:
     """Load one checkpoint for the shared greedy decoding loop."""
+    _validate_config(config)
     args = ModelArguments(model_name_or_path=config.model_a_path, dtype=config.dtype)
     model = get_model(args, device_map=_device_map(config.model_a_device))
     tokenizer = get_tokenizer(args)
@@ -111,6 +115,7 @@ def build_tse_sampler(
     config: TSEConfig, models: TSEModels
 ) -> TSESampler | CTCATSESampler | CTCAUnionSampler:
     """Build the sampler shared by evaluation and smoke tests."""
+    _validate_config(config)
     if not config.ctca_enabled:
         return TSESampler(
             models.model_a,
@@ -151,12 +156,25 @@ def build_tse_sampler(
         master_cache_id=getattr(config, f"model_{master}_path"),
         auxiliary_cache_id=getattr(config, f"model_{auxiliary}_path"),
         fusion_device=config.fusion_device,
+        alignment=config.ctca_alignment,
+        span_search=config.ctca_span_search,
     )
 
 
 def _validate_config(config: TSEConfig) -> None:
+    if config.ctca_alignment not in CTCA_ALIGNMENTS:
+        raise ValueError(f"Unknown CTCA alignment {config.ctca_alignment!r}")
     if config.ctca_commitment_mode not in {"projection", "union"}:
         raise ValueError("ctca_commitment_mode must be 'projection' or 'union'")
+    if config.ctca_alignment != "legacy":
+        if not config.ctca_enabled or config.ctca_commitment_mode != "projection" or config.model_b_path is None:
+            raise ValueError("SA-CTCA requires two models and CTCA projection commitment")
+        validate_span_sampling(
+            selection_mode="tse", weighting_mode=config.weighting_mode,
+            temperature=config.temperature, remasking=config.remasking,
+            stochastic_transfer=config.stochastic_transfer, capture_logits=config.capture_logits,
+            alpha=config.alpha,
+        )
     if not config.ctca_enabled:
         if config.ctca_commitment_mode == "union":
             raise ValueError("Union commitment requires ctca_enabled=true")
@@ -164,6 +182,8 @@ def _validate_config(config: TSEConfig) -> None:
     if config.master_model not in {"a", "b"}:
         raise ValueError("master_model must be 'a' or 'b'")
     if config.ctca_commitment_mode == "union":
+        return
+    if config.ctca_alignment != "legacy":
         return
     if config.ctca_anchor_temperature <= 0:
         raise ValueError("ctca_anchor_temperature must be positive")

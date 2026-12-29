@@ -6,6 +6,8 @@ Run an evaluation with:
 
 from dataclasses import dataclass
 
+from ..ctca.native import SpanSearchConfig
+
 
 @dataclass
 class TSEConfig:
@@ -44,3 +46,6 @@ class TSEConfig:
     ctca_num_anchors: int | str = "auto"
     ctca_min_anchors: int = 128
     begin_suppress_tokens: list[int] | None = None
+    ctca_alignment: str = "legacy"
+    ctca_experiment: str = "original"
+    ctca_span_search: SpanSearchConfig = SpanSearchConfig()

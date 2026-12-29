@@ -8,6 +8,7 @@ import atexit
 import json
 import os
 import time
+from dataclasses import asdict
 from functools import partial
 
 import accelerate
@@ -21,6 +22,7 @@ from tqdm import tqdm
 
 from dllm.core.eval.mdlm import _parse_token_list
 from dllm.pipelines.tse.ctca.distribution_trace import DistributionTrace
+from dllm.pipelines.tse.ctca.native import SpanSearchConfig, validate_span_sampling
 from dllm.pipelines.tse.loader import (
     build_tse_sampler,
     load_tse_baseline,
@@ -91,6 +93,9 @@ class TSEEvalHarness(LM):
             normalize_entropy=_as_bool(kwargs.get("normalize_entropy", True)),
             ctca_enabled=_as_bool(kwargs.get("ctca_enabled", False)),
             ctca_commitment_mode=kwargs.get("ctca_commitment_mode", "projection"),
+            ctca_alignment=kwargs.get("ctca_alignment", "legacy"),
+            ctca_experiment=kwargs.get("ctca_experiment", "original"),
+            ctca_span_search=SpanSearchConfig.from_options(kwargs),
             master_model=kwargs.get("master_model", "a"),
             ctca_cache_dir=kwargs.get("ctca_cache_dir", ".cache/ctca"),
             ctca_force_rebuild=_as_bool(
@@ -133,10 +138,22 @@ class TSEEvalHarness(LM):
                 "The single-checkpoint control uses greedy tokens, max-probability "
                 "position ranking, and deterministic transfers"
             )
+        if self.config.ctca_experiment != "original" and (
+            not self.config.ctca_enabled or self.config.ctca_commitment_mode != "projection"
+        ):
+            raise ValueError("CTCA experiments require CTCA projection")
         self._ctca_trace_path = kwargs.get("ctca_trace_path")
         self._ctca_trace_doc_id = int(kwargs.get("ctca_trace_doc_id", 0))
         distribution_dir = kwargs.get("ctca_distribution_dir")
         trace_manifest = kwargs.get("ctca_trace_manifest")
+        if self.config.ctca_alignment != "legacy":
+            validate_span_sampling(
+                selection_mode=self.selection_mode, weighting_mode=self.config.weighting_mode,
+                temperature=self.config.temperature, remasking=self.config.remasking,
+                stochastic_transfer=self.config.stochastic_transfer, alpha=self.config.alpha,
+                capture_logits=self.config.capture_logits,
+                trace_distributions=bool(distribution_dir or trace_manifest),
+            )
         if self.config.ctca_commitment_mode == "union" and (
             self._ctca_trace_path or distribution_dir or self.config.capture_logits
         ):
@@ -243,6 +260,11 @@ class TSEEvalHarness(LM):
             "begin_suppress_tokens": self.config.begin_suppress_tokens,
             "ctca_enabled": self.config.ctca_enabled,
             "ctca_commitment_mode": self.config.ctca_commitment_mode,
+            "ctca_alignment": self.config.ctca_alignment,
+            "ctca_span_search": asdict(
+                self.sampler.span_search if self.config.ctca_alignment != "legacy"
+                else self.config.ctca_span_search
+            ),
             "ctca_anchor_temperature": self.config.ctca_anchor_temperature,
             "ctca_projection_temperature": self.config.ctca_projection_temperature,
             "ctca_projection_mode": self.config.ctca_projection_mode,
@@ -368,6 +390,8 @@ class TSEEvalHarness(LM):
             batch = requests[start : start + self.batch_size]
             contexts, generation_kwargs = zip(*[instance.args for instance in batch])
             prompts, sampler_inputs = self._encode_prompts(contexts)
+            if self.config.ctca_experiment != "original":
+                sampler_inputs["ctca_experiment"] = self.config.ctca_experiment
             if self.config.begin_suppress_tokens:
                 sampler_inputs["begin_suppress_tokens"] = self.config.begin_suppress_tokens
             trace_index = None
@@ -395,6 +419,11 @@ class TSEEvalHarness(LM):
                         "model_a": self.config.model_a_path,
                         "model_b": self.config.model_b_path,
                         "relative_projection_mode": self.config.ctca_projection_mode,
+                        **(
+                            {"ctca_alignment": self.config.ctca_alignment,
+                             "ctca_span_search": asdict(self.sampler.span_search)}
+                            if self.config.ctca_alignment != "legacy" else {}
+                        ),
                         "max_new_tokens": self.config.max_new_tokens,
                         "master_mask_id": self.tokenizer.mask_token_id,
                         "master_prompt_ids": prompts[trace_index].tolist(),
@@ -434,6 +463,26 @@ class TSEEvalHarness(LM):
                 )
             outputs.extend(batch_outputs)
             batch_seconds = time.perf_counter() - batch_start_time
+            entropy_metrics = {}
+            if self.config.ctca_experiment == "entropy":
+                entropy_metrics = self.sampler.last_entropy_metrics
+            if self.config.ctca_experiment != "original":
+                if batch_log := os.environ.get("CTCA_BATCH_LOG"):
+                    with open(batch_log, "a", encoding="utf-8") as stream:
+                        stream.write(json.dumps({
+                            **entropy_metrics,
+                            "batch": batch_index,
+                            "examples": len(batch),
+                            "steps": self.sampler.last_steps,
+                            "extra_commits": self.sampler.last_extra_commits,
+                            "seconds": batch_seconds,
+                        }) + "\n")
+                print(
+                    f"ctca_experiment={self.config.ctca_experiment} batch={batch_index} "
+                    f"steps={self.sampler.last_steps} extra_commits={self.sampler.last_extra_commits} "
+                    f"seconds={batch_seconds:.3f}",
+                    *(f"{key}={value}" for key, value in entropy_metrics.items()), flush=True,
+                )
             if self._progress_wandb_run is not None and (
                 batch_index % self._progress_wandb_log_interval == 0
                 or len(outputs) == request_count
@@ -456,6 +505,7 @@ class TSEEvalHarness(LM):
                 )
                 self._progress_wandb_run.log(
                     {
+                        **{f"selection/{k}": v for k, v in entropy_metrics.items()},
                         "progress/examples_done": examples_done,
                         "progress/examples_total": request_count,
                         "progress/batches_done": batch_index,
