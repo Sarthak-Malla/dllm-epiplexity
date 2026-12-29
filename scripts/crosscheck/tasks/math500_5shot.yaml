@@ -1,0 +1,32 @@
+# MATH500 with five worked examples, shared by both models and the fusion.
+task: math500_5shot
+dataset_path: HuggingFaceH4/MATH-500
+dataset_name: default
+output_type: generate_until
+test_split: test
+process_docs: !function math500_fewshot.process_docs
+doc_to_text: "Solve the following math problem. Show your reasoning, and end with a final answer. {{problem}}\nAnswer:"
+doc_to_target: "{{answer}}"
+fewshot_config:
+  sampler: first_n
+  samples: !function math500_fewshot.examples
+  doc_to_target: "{{solution}}"
+num_fewshot: 5
+generation_kwargs:
+  until:
+    - "Problem:"
+    - "Solve the following math problem"
+  do_sample: false
+  temperature: 0
+process_results: !function math500_fewshot.process_results
+filter_list:
+  - name: final_answer
+    filter:
+      - function: custom
+        filter_fn: !function math500_fewshot.filter_answers
+metric_list:
+  - metric: exact_match
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0
