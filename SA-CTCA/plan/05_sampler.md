@@ -1,0 +1,20 @@
+# 05 · Connect the decoding loop
+
+**Complete** — [Stage 05 evidence](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/plan/05_evidence.md)
+
+**Entry** — Verified native rows, search, path selection and fusion. **Output** — A runnable opt-in path through smoke and evaluation, with deterministic end-to-end tests.
+
+## Wiring order
+
+- [x] Add the [proposed switch and search settings](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/plan/README.md) to [TSEConfig](/home/juan.guevara/naruto/dllm-epiplexity/dllm/pipelines/tse/models/configuration.py). Validate in [loader](/home/juan.guevara/naruto/dllm-epiplexity/dllm/pipelines/tse/loader.py) and direct sampler entry points. Thread settings through `build_tse_sampler` and test defaults plus invalid combinations. Initially require CTCA projection commitment, TSE selection, static weighting and deterministic greedy transfers for C1–C4. Route standalone, union and legacy controls through their existing modes.
+- [x] In [CTCATSESampler](/home/juan.guevara/naruto/dllm-epiplexity/dllm/pipelines/tse/ctca_sampler.py) initialize common devices and mask filters for both paths. Gate legacy embedding extraction, `CrossTokenizerAligner` registration, cache warming and diagnostics behind the legacy choice. Check `require_projection` in model loading so anchor-specific requirements apply only where used.
+- [x] In `sample` dispatch after native predictions. For C1–C4 run discovery, alignment and fusion on the active block. Convert model-A weight `alpha` to `w_aux = 1−alpha` for A master and `w_aux = alpha` for B master. Test with unequal weights. Feed the already fused rows directly to [fused_confidence](/home/juan.guevara/naruto/dllm-epiplexity/dllm/pipelines/tse/scoring.py). Bypass legacy projection and its second weighting/mixing operation.
+- [x] Keep [select_positions and commit_tokens](/home/juan.guevara/naruto/dllm-epiplexity/dllm/pipelines/tse/selection.py) responsible for the exact scheduled count per example. Discard hypothetical paths after each round. Only the master writes. Rebuild the auxiliary from the latest master text. Verify prompt handling, suppression, EOS, padding, final decoding and stable ties.
+- [x] Expose settings in [eval](/home/juan.guevara/naruto/dllm-epiplexity/dllm/pipelines/tse/eval.py), its run metadata, [smoke CLI](/home/juan.guevara/naruto/dllm-epiplexity/scripts/tse/smoke.py), [evaluation launcher](/home/juan.guevara/naruto/dllm-epiplexity/scripts/tse/ctca/ctca_static_gsm8k_slurm.sh) and [smoke launcher](/home/juan.guevara/naruto/dllm-epiplexity/scripts/tse/ctca/ctca_static_smoke_slurm.sh). Check resolved settings from config to sampler using small tests. Ensure default invocations reproduce Stage 00.
+- [x] Handle focused and full trace callbacks explicitly. The legacy code reads projection routes and smoke requests anchor diagnostics and captured rows. Provide span-specific summaries with active positions, matches, gaps, λ, selected tokens and reason codes. Test the smoke logger. Reject unsupported legacy-only dump requests early with a clear message. Keep heavy tensor capture opt-in.
+
+## First connected run
+
+Drive the actual sampling loop with stub logits that force the J01 order. Assert the 1:2 match contributes evidence for ` playing` and leaves ` outside` master-only. Commit master slots 2, 1, 3. Expect masks 3 → 2 → 1 → 0 on both views and three forward calls per model. Repeat with reversed roles, no matches, shifted matches, multiple blocks, invalid auxiliary support and the [2,2,1] schedule. Count calls with search, alignment and fusion **enabled**. Include a control with them disabled.
+
+**Exit · G3** — [I–J](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/09_full_design_test_spec.md) pass. Run the [regression set](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/plan/00_baseline.md) plus all new tests, verify master-only equivalence at zero auxiliary weight, and link an end-to-end trace for each variant. Proceed to [integration](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/plan/06_integration.md).

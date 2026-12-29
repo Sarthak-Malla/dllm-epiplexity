@@ -1,0 +1,13 @@
+# 01 · Expose native rows and mask correspondence
+
+**Complete** — [Stage 01 evidence and top-32 input contract](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/plan/01_evidence.md)
+
+**Entry** — Stage 00 fixtures. **Output** — One read-only view per example and round for the span search.
+
+- [x] In [canvas construction](/home/juan.guevara/naruto/dllm-epiplexity/dllm/pipelines/tse/ctca/canvas.py), record the mapping when each unresolved master slot appends a native auxiliary mask. Keep the master generation index, absolute master column, auxiliary generation index, absolute native row and flattened active-row index distinct. Test retokenized expansion, contraction, adjacent runs that merge and a literal mask-looking string.
+- [x] In [CTCATSESampler](/home/juan.guevara/naruto/dllm-epiplexity/dllm/pipelines/tse/ctca_sampler.py), share forward work from `_forward_aligned_probabilities` up to the point before `spatial_warp_model_probabilities`. Reuse `_build_auxiliary_batch`, [forward_token_logits](/home/juan.guevara/naruto/dllm-epiplexity/dllm/pipelines/tse/utils.py) and `_model_probabilities`. Apply Dream's shift once. Gather the auxiliary mask rows by native index after each rebuild. Preserve full-vocabulary lookup even for rare pieces. Keep the legacy path covered by Stage 00 replay.
+- [x] Partition each example's unresolved generation slots into maximal contiguous runs intersected with the active block. Pair runs through the ordered mask map. Two active rows separated by a committed slot must stay in different runs. Preserve the flattened order used by [selection](/home/juan.guevara/naruto/dllm-epiplexity/dllm/pipelines/tse/selection.py).
+- [x] Validate the two roles, positive dimensions, actual schedule, ID support, finite temperatures and rows, context capacity and mask correspondence. Validate proposed search settings before use. Fail explicitly on invalid master state or a corrupted mapping. For unusable auxiliary evidence with valid state, record the reason and abstain locally.
+- [x] Test sentinel logits on adjacent rows, heterogeneous prompt lengths, padding, repeated rebuilding, cached versus fresh runs and exact byte preservation. For a five-token auxiliary prompt and generation `[mask, play, ing, mask]`, expect native mask positions 5 and 8 before logit convention handling. Record actual tokenizer revisions and verified boundary fixtures for reuse.
+
+**Exit · G0** — [A–C](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/09_full_design_test_spec.md) pass on synthetic inputs and applicable real tokenizer fixtures. C0 reproduces its reference. Hand the per-region rows and mappings to [candidate discovery](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/plan/02_candidates.md).

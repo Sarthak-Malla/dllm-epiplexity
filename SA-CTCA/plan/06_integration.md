@@ -1,0 +1,14 @@
+# 06 · Validate real models and measure cost
+
+**Long-canvas profile complete.** The [Stage 06 evidence](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/plan/06_evidence.md) records the GPU pilots and the 256/512/768-slot results. G4 stays open pending phase-level timings, task-run resource limits, and the BF16 parity decision.
+
+**Entry** — Stage 05 connected decoder. **Output** — A tested C4 configuration and an explicit resource budget for the comparison.
+
+- [ ] Pin LLaDA and Dream checkpoint and tokenizer revisions. Reuse Stage 01 fixtures. Record native IDs and exact decoded bytes for available splits and merges. Document unavailable examples. Validate prompt offsets, Dream's preceding-position logits, whitespace, Unicode, indentation, stop tokens and context expansion on real inputs.
+- [ ] Run tiny arithmetic, code and reasoning prompts with each master assignment. Enable [section O assertions](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/09_full_design_test_spec.md) at every step. Compare individual versus batched runs, deterministic replay, zero auxiliary weight versus standalone, identical-tokenizer full coverage versus ordinary fusion and disabled-feature replay versus C0.
+- [ ] For the same state, log eligible and matched counts on each grid, gap counts, arities, signed shifts, ambiguity, rejection reasons, Z values, λ, master-only versus fused top-1 and selected positions. Check denominators against the traced path. Distinguish missed search candidates from an observed mismatch.
+- [ ] Measure C0 and C4 on the same hardware with warm-up and matched capture settings. Separate initialization, model forwards, reconstruction, tokenization/search, DP, aggregation and total generation time. Record calls, native lengths, peak host/device memory and throughput. Exercise 256, 512 and 768 slots, fragmented runs, repeated strings and growing caches.
+- [ ] Use pilot measurements to set numerical memory and latency limits for the target hardware before full runs. If over budget, profile joins, repeated decoding, synchronization, copies and cache growth. Recheck numerical and path equivalence after optimizations. Label any search-bound change as a new configuration.
+- [ ] Inject bad rows, mapping failures and exhausted context. Verify logged auxiliary abstention or explicit failure as specified. Save the command, code revision, settings, seeds, input IDs and timing protocol for replay.
+
+**Exit · G4** — Record [K–L](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/09_full_design_test_spec.md) outcomes and G0–G4 sign-off. Resolve correctness failures before claiming conformance. A failed resource limit blocks efficiency claims and calls for a documented scaling decision. Proceed to [research evaluation](/home/juan.guevara/naruto/dllm-epiplexity/SA-CTCA/plan/07_evaluation.md).
