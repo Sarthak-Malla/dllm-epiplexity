@@ -24,7 +24,9 @@ class ModelCanvasView:
     attention_mask: torch.Tensor
     generation_start: int
     offsets: tuple[Span, ...]
-    overlap_matrix: torch.Tensor
+    overlap_matrix: torch.Tensor | None
+    # Generation-relative (master slot, native mask index), in canvas order.
+    mask_pairs: tuple[tuple[int, int], ...] = ()
 
     @property
     def generation_length(self) -> int:
@@ -219,6 +221,8 @@ def build_model_canvas_view(
     model_mask_token_id: int,
     run_cache: CanvasRunCache | None = None,
     master_range: range | None = None,
+    verify_runs: bool = False,
+    build_overlap: bool = True,
 ) -> ModelCanvasView:
     """Derive a native model view.
 
@@ -235,11 +239,13 @@ def build_model_canvas_view(
             raise ValueError("model_tokenizer must define mask_token_id")
 
     native_generated_ids: list[int] = []
+    mask_pairs = []
     native_offsets: list[Span] = []
     with timer("ctca.canvas.build_native_generation"):
         index = 0
         while index < len(generated_ids):
             if generated_ids[index] == master_mask_token_id:
+                mask_pairs.append((index, len(native_generated_ids)))
                 native_generated_ids.append(int(model_mask_token_id))
                 native_offsets.append((float(index), float(index + 1)))
                 index += 1
@@ -261,6 +267,8 @@ def build_model_canvas_view(
                     encoded_ids, character_offsets = encode_with_offsets(
                         model_tokenizer, run_text
                     )
+                if verify_runs and not encoded_ids:
+                    raise ValueError("Committed text has no lossless auxiliary encoding")
                 if not encoded_ids:
                     fallback_id = getattr(model_tokenizer, "unk_token_id", None)
                     if fallback_id is None:
@@ -277,8 +285,14 @@ def build_model_canvas_view(
                     ),
                     prefix_boundaries=boundaries,
                 )
-                if run_cache is not None:
-                    run_cache[run_key] = cached_run
+            if verify_runs:
+                text = _decode(master_tokenizer, run_ids)
+                if (model_mask_token_id in cached_run.encoded_ids
+                        or "\ufffd" in text
+                        or _decode(model_tokenizer, cached_run.encoded_ids) != text):
+                    raise ValueError("Committed run failed lossless auxiliary reconstruction")
+            if run_cache is not None:
+                run_cache[run_key] = cached_run
 
             with timer("ctca.canvas.map_offsets_to_master_slots"):
                 native_generated_ids.extend(cached_run.encoded_ids)
@@ -301,11 +315,14 @@ def build_model_canvas_view(
             master_range = range(len(generated_ids))
         master_offsets = tuple((float(i), float(i + 1)) for i in master_range)
     with timer("ctca.canvas.overlap_matrix"):
-        overlap = build_canvas_overlap_matrix(native_offsets, master_offsets)
+        overlap = (
+            build_canvas_overlap_matrix(native_offsets, master_offsets) if build_overlap else None
+        )
     return ModelCanvasView(
         input_ids=all_ids,
         attention_mask=attention_mask,
         generation_start=len(prompt_ids),
         offsets=tuple(native_offsets),
         overlap_matrix=overlap,
+        mask_pairs=tuple(mask_pairs),
     )
