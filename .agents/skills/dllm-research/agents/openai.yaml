@@ -1,0 +1,4 @@
+interface:
+  display_name: "dLLM Research"
+  short_description: "Maintain the counterfactual decoding study and run records"
+  default_prompt: "Use $dllm-research to check the current study, reconcile run evidence, and identify the next experiment."

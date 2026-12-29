@@ -1,0 +1,15 @@
+/plan/
+/research/
+/results/*
+!/results/.gitkeep
+/data/
+/logs/
+*.log
+*.out
+*.err
+*.jsonl
+*.arrow
+*.safetensors
+*.pt
+*.ckpt
+__pycache__/
