@@ -1,0 +1,4 @@
+include: ../../../lm-evaluation-harness/lm_eval/tasks/ifeval/ifeval.yaml
+task: ifeval_jsonl
+custom_dataset: !function ifeval_data.load_dataset
+process_results: !function ifeval_data.process_results
