@@ -9,12 +9,15 @@
 #SBATCH --mem=64G
 #SBATCH --time=03:00:00
 #SBATCH --exclude=gpu-03,gpu-06,gpu-07,gpu-15,gpu-21,gpu-38,gpu-52,gpu-56
-#SBATCH --output=/home/juan.guevara/naruto/dllm-counterfactual/counterfactual/results/%x-%j.log
+#SBATCH --output=/home/juan.guevara/naruto/dllm-counterfactual/.logs/%x-%j.out
+#SBATCH --error=/home/juan.guevara/naruto/dllm-counterfactual/.logs/%x-%j.err
+#SBATCH --open-mode=append
 set -eo pipefail
 cd /home/juan.guevara/naruto/dllm-counterfactual
 if [[ -f ~/.zshrc ]]; then source ~/.zshrc; else source /apps/local/conda_init.sh; fi
 conda activate dllm
 set -u
+export CF_SPLIT_LOGS=1
 source counterfactual/slurm/record.sh
 export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4
 if [[ "${1:-}" == pair ]]; then

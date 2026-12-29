@@ -26,10 +26,14 @@ def dataset():
     return Dataset.from_file(str(base/"7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544/openai_humaneval-test.arrow"))
 
 
-def prepare_code(n):
+def prepare_code(n, *, fresh=False):
     from lm_eval.tasks.humaneval.sanitize_utils import sanitize
     rows = dataset()
-    row = rows[random.Random(42).sample(range(len(rows)),64)[n]]
+    original = random.Random(42).sample(range(len(rows)),64)
+    if fresh:
+        remaining = sorted(set(range(len(rows))) - set(original))
+        original = random.Random(909).sample(remaining, 96)
+    row = rows[original[n]]
     prefix = row["prompt"]
     text = ("<|startoftext|><|start_header_id|>user<|end_header_id|>\n\n"
             "Complete the following python code:\n" + prefix.rstrip() +

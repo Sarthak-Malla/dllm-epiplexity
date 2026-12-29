@@ -68,3 +68,10 @@ summary = compare([log])
 assert summary["paired"]["context vs position / all"]["fixes"] == 4
 assert summary["reference"]["all"]["steps"] == 16
 print("Comparison checks passed")
+
+from ..decoding.branches import standalone
+
+for model in ("A", "B"):
+    state, calls = standalone(lambda s,k: fake(model,s,k),64)
+    reference = diagnose(lambda m,s,k: fake(model,s,k),64,0)
+    assert state == reference["base"] and calls == len(reference["frames"])

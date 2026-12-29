@@ -6,7 +6,7 @@ from .canvas import MASK, active, order, put
 from .disagreement import frame
 
 
-def diagnose(predict, size, seed):
+def diagnose(predict, size, seed, policy=None):
     calls = Counter()
 
     def get(m, state, slots):
@@ -19,6 +19,8 @@ def diagnose(predict, size, seed):
         t = len(frames)
         a, b = (get(m, state, slots) for m in "AB")
         info, acts = frame(a, b, slots, size, previous, seed*1000+t)
+        if policy is not None:
+            acts = policy(info, b, slots, size, seed*1000+t)
         if acts:
             choices[t] = state, acts
         frames.append(info)
@@ -51,8 +53,20 @@ def diagnose(predict, size, seed):
                     s = put(s, {k:tokens[k] for k in rank[:n]})
                 cache[cache_key] = s
             completed[name] = cache[cache_key]
-        lp, lc = (odds.get(tuple(sorted(actions[k].items()))) for k in ("position","context"))
-        gamma = lc-lp if lc is not None and lp is not None else None
+        gamma = None
+        if "context" in actions:
+            lp, lc = (odds.get(tuple(sorted(actions[k].items()))) for k in ("position","context"))
+            gamma = lc-lp if lc is not None and lp is not None else None
         trials.append(dict(step=t, quarter=q, eligible=len(eligible), actions=actions,
                            outputs=completed, gamma=gamma))
     return dict(frames=frames, trials=trials, base=base, calls=dict(calls))
+
+
+def standalone(predict, size):
+    state = [MASK]*size
+    calls = 0
+    while slots := active(state):
+        rank, tokens = order(predict(state, slots), slots, size)
+        state = put(state, {i:tokens[i] for i in rank[:4]})
+        calls += 1
+    return state, calls

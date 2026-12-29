@@ -16,3 +16,14 @@ def adapter(task):
         from .ifeval import prepare
         return prepare
     raise ValueError(task)
+
+
+
+def landscape_adapter(task):
+    if task == "gsm8k":
+        get = adapter(task)
+        return lambda n: get(n+400)
+    if task == "humaneval":
+        get = adapter(task)
+        return lambda n: get(n, fresh=True)
+    raise ValueError(task)

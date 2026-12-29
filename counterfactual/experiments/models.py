@@ -20,8 +20,19 @@ def tokenizer():
     return b
 
 
-def load_models():
+def load_models(keys="AB"):
     import torch
     return {key: LLaDAModelLM.from_pretrained(
         str(path), dtype=torch.bfloat16, device_map={"": index}, local_files_only=True
-    ).eval() for index, (key, path) in enumerate(zip("AB", paths))}
+    ).eval() for index, (key, path) in enumerate((k,p) for k,p in zip("AB", paths) if k in keys)}
+
+
+def probabilities(model, ids, state, slots, task):
+    import torch
+    from ..decoding.canvas import MASK, EOS
+    x = torch.tensor([ids+state], device=model.device)
+    logits = model(x, attention_mask=torch.ones_like(x)).logits[0,[len(ids)+k for k in slots]].float()
+    if task == "humaneval":
+        logits[:,EOS] = -torch.inf
+    logits[:,MASK] = -torch.inf
+    return logits.softmax(-1)

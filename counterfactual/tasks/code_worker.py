@@ -1,7 +1,7 @@
 """HumanEval test worker. Invoked by the task adapter via Python -I -S."""
 import collections, collections.abc, copy, datetime, decimal, fractions, functools
 import heapq, itertools, math, operator, random, re, statistics, string, typing
-import bisect, cmath, enum, hashlib, json, resource, sys, os, ctypes
+import array, bisect, cmath, enum, hashlib, json, resource, sys, os, ctypes
 
 source = sys.stdin.read()
 random.seed(0)
