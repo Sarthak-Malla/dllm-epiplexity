@@ -1,19 +1,24 @@
-#!/usr/bin/env bash
-#SBATCH --job-name=dllm
+#!/bin/bash
+#SBATCH --job-name=dllm-train
+#SBATCH --output=.logs/%x_%j.out
+#SBATCH --error=.logs/%x_%j.err
+#SBATCH --time=04:00:00
 #SBATCH --nodes=1
-#SBATCH --gres=gpu:8
-#SBATCH --cpus-per-task=24
+#SBATCH --partition=long
+#SBATCH --qos=gpu-12
+#SBATCH --gres=gpu:1
+#SBATCH --mem=64G
 #SBATCH --ntasks-per-node=1
-#SBATCH --partition=mllm_safety
-#SBATCH --quotatype=spot
-#SBATCH --output=./.logs/%x-%j.out
-#SBATCH --err=./.logs/%x-%j.err
-#SBATCH --requeue
-#SBATCH --time=3-00:00:00
+#SBATCH --cpus-per-task=64
+
+cat scripts/train.conf
+source scripts/train.conf || exit 1
+echo "Partition=$SLURM_JOB_PARTITION QoS=$SLURM_JOB_QOS"
+srun nvidia-smi || exit 1
 
 # ===== Cluster variables =====
 NUM_NODES=${SLURM_NNODES}
-GPUS_PER_NODE=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | wc -l)
+GPUS_PER_NODE=${SLURM_GPUS_ON_NODE:?}
 WORLD_SIZE=$((NUM_NODES * GPUS_PER_NODE))
 NODELIST=($(scontrol show hostnames "${SLURM_JOB_NODELIST}"))
 MASTER_ADDR=${NODELIST[0]}
@@ -40,8 +45,6 @@ export NCCL_ASYNC_ERROR_HANDLING=1
 export PYTHONPATH=.
 
 # ===== Default options =====
-accelerate_config="zero2"
-script_path="scripts/examples/llada_sft.py"
 
 # ===== Parse arguments =====
 # Stop parsing known options as soon as we hit an unknown one
