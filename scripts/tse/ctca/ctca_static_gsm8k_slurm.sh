@@ -6,7 +6,7 @@
 #SBATCH --nodes=1
 #SBATCH --partition=long
 #SBATCH --qos=gpu-12
-#SBATCH --exclude=gpu-37,gpu-62
+#SBATCH --exclude=gpu-37
 #SBATCH --gres=gpu:2
 #SBATCH --mem=128G
 #SBATCH --ntasks-per-node=1
@@ -147,6 +147,16 @@ RUN_NAME="ctca-${task}-${experiment_name}-${SLURM_JOB_ID}"
 
 MODEL_ARGS="model_a=${model_a},model_b=${model_b},model_a_device=${model_a_device},model_b_device=${model_b_device},fusion_device=${fusion_device},dtype=${dtype},max_new_tokens=${max_new_tokens},steps=${steps},block_size=${block_size},selection_mode=${selection_mode},weighting_mode=${weighting_mode},alpha=${alpha},temperature_a=${temperature_a},temperature_b=${temperature_b},weight_temperature=${weight_temperature},temperature=${temperature},remasking=${remasking},stochastic_transfer=${stochastic_transfer},capture_logits=${capture_logits},normalize_entropy=${normalize_entropy},epsilon=${epsilon},ctca_enabled=${ctca_enabled},master_model=${master_model},ctca_cache_dir=${ctca_cache_dir},ctca_force_rebuild=${ctca_force_rebuild},ctca_anchor_temperature=${ctca_anchor_temperature},ctca_projection_temperature=${ctca_projection_temperature},ctca_chunk_size=${ctca_chunk_size},ctca_projection_mode=${ctca_projection_mode},ctca_projection_top_k=${ctca_projection_top_k},ctca_num_anchors=${ctca_num_anchors},ctca_min_anchors=${ctca_min_anchors}"
 MODEL_ARGS="${MODEL_ARGS},ctca_commitment_mode=${ctca_commitment_mode}"
+if [[ -n "${ctca_experiment:-}" ]]; then
+    MODEL_ARGS+=",ctca_experiment=${ctca_experiment}"
+fi
+MODEL_ARGS+=",ctca_alignment=${ctca_alignment:-legacy}"
+for option in top_k max_length beam band threshold master_gap auxiliary_gap shift_penalty; do
+    setting="ctca_span_${option}"
+    if [[ -v "${setting}" ]]; then
+        MODEL_ARGS+=",$setting=${!setting}"
+    fi
+done
 if [[ -n "${begin_suppress_tokens:-}" ]]; then
     MODEL_ARGS+=",begin_suppress_tokens=${begin_suppress_tokens}"
 fi
@@ -177,12 +187,27 @@ if [[ "${log_samples:-false}" == "true" ]]; then
     RESULT_PATH=".logs/${RUN_NAME}/results.json"
     eval_args+=(--log_samples)
 fi
+RESULT_PATH="${result_path_override:-${RESULT_PATH}}"
 eval_args+=(--output_path "${RESULT_PATH}")
+if [[ -n "${eval_samples_path:-}" ]]; then
+    eval_args+=(--samples "${eval_samples_path}")
+fi
+if [[ -n "${eval_seed:-}" ]]; then
+    eval_args+=(--seed "${eval_seed}")
+fi
 if [[ -n "${limit:-}" ]]; then
     eval_args+=(--limit "${limit}")
 fi
-accelerate launch --num_processes 1 dllm/pipelines/tse/eval.py "${eval_args[@]}"
+launch=(accelerate launch --num_processes 1 dllm/pipelines/tse/eval.py "${eval_args[@]}")
+if [[ -n "${ctca_experiment:-}" ]]; then
+    python scripts/tse/measure_ctca.py "${RESULT_PATH}" "${task}" "${launch[@]}"
+else
+    "${launch[@]}"
+fi
 
+if [[ "${log_eval_wandb:-true}" == "false" ]]; then
+    exit 0
+fi
 python scripts/tse/log_eval_to_wandb.py \
     --result-path "${RESULT_PATH}" \
     --project "${progress_wandb_project}" \

@@ -100,6 +100,9 @@ def main() -> None:
 
     run = wandb.init(**init_kwargs)
     metrics = flatten_numbers(result.get("results", result))
+    measurement_path = result_path.parent / "metrics.json"
+    if os.environ.get("CTCA_LOG_MEASUREMENTS") == "1" and measurement_path.is_file():
+        metrics.update(flatten_numbers(json.loads(measurement_path.read_text()), "measurements"))
     if metrics:
         run.log(metrics)
         for key, value in metrics.items():
