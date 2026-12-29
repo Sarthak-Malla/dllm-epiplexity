@@ -5,11 +5,13 @@ import json
 import socket
 import time
 from dataclasses import asdict, replace
+from pathlib import Path
 
 import torch
 from lm_eval.__main__ import cli_evaluate
 from lm_eval.api.registry import register_model
 from lm_eval.models.utils import handle_stop_sequences
+from lm_eval.utils import handle_non_serializable, hash_string
 from tqdm import tqdm
 
 from dllm import utils
@@ -34,7 +36,7 @@ class LLaDATSEEvalHarness(BaseEvalHarness):
     def __init__(
         self, instruction_a: str = "", instruction_b: str = "",
         study_manifest: str = "", study_arm: str = "", study_output: str = "",
-        pretrained_b: str = "",
+        pretrained_b: str = "", trace_output: str = "",
         **kwargs,
     ):
         self.instruction_a = instruction_a
@@ -66,6 +68,11 @@ class LLaDATSEEvalHarness(BaseEvalHarness):
             **kwargs,
         )
         self.context_limit = int(kwargs.get("max_length", LLaDAEvalConfig.max_length))
+        self.trace_output = Path(trace_output) if trace_output else None
+        if self.trace_output is not None:
+            if study_manifest or self.batch_size != 1 or self.world_size != 1:
+                raise ValueError("trace_output requires batch size one, one process, and no GSM8K study")
+            self.trace_output.touch(exist_ok=False)
         self.study = None
         if study_manifest:
             if self.batch_size != 1 or self.world_size != 1:
@@ -158,7 +165,9 @@ class LLaDATSEEvalHarness(BaseEvalHarness):
             sample_args = {}
             started = time.monotonic()
             windowed = self.sampler_config.fusion_window != "full"
-            if self.study is not None and (windowed or self.study.arm == self.study.trace_arm):
+            if self.trace_output is not None:
+                sample_args = {"trace_step": trace.append, "trace_distributions": False}
+            elif self.study is not None and (windowed or self.study.arm == self.study.trace_arm):
                 doc_id = self.study.ids[batch[0].doc_id]
                 sample_args = {
                     "trace_step": trace.append,
@@ -167,7 +176,11 @@ class LLaDATSEEvalHarness(BaseEvalHarness):
             continuation = self.sampler.sample(
                 primary, self.sampler_config, auxiliary_inputs=auxiliary, **sample_args
             )
-            if (self.pretrained_b or windowed) and sample_args and len(trace) != self.sampler_config.steps:
+            if (
+                sample_args
+                and (self.trace_output is not None or self.pretrained_b or windowed)
+                and len(trace) != self.sampler_config.steps
+            ):
                 raise RuntimeError("Incomplete decoding trace")
             if self.sampler_config.return_dict:
                 continuation = continuation.sequences
@@ -191,6 +204,20 @@ class LLaDATSEEvalHarness(BaseEvalHarness):
                 response = answer[:end]
                 if self.study is not None:
                     self.study.record(request, response, time.monotonic() - started, trace)
+                if self.trace_output is not None:
+                    row = {
+                        "task": request.task_name,
+                        "doc_id": request.doc_id,
+                        "doc_hash": hash_string(json.dumps(
+                            request.doc, indent=2, default=handle_non_serializable, ensure_ascii=False,
+                        )),
+                        "prompt_hash": hash_string(str(request.args[0])),
+                        "response": response,
+                        "seconds": time.monotonic() - started,
+                        "trace": trace,
+                    }
+                    with self.trace_output.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
                 outputs.append(response)
         return outputs
 

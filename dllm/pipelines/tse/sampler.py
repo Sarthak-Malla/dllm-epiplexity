@@ -13,7 +13,7 @@ from transformers import PreTrainedModel
 
 from dllm.core.samplers.base import BaseSampler, BaseSamplerConfig, BaseSamplerOutput
 from dllm.core.samplers.utils import get_num_transfer_tokens
-from dllm.pipelines.tse.trace import summarize_step
+from dllm.pipelines.tse.trace import jensen_shannon_divergence, summarize_step
 
 
 @dataclass
@@ -28,14 +28,31 @@ class TSESamplerConfig(BaseSamplerConfig):
     token_source: str = "fused"
     suppress_tokens: tuple[int, ...] = ()
     fusion_window: str = "full"
+    disagreement_penalty: float = 0.0
+    log_prob: bool = False
 
     def __post_init__(self):
         if min(self.max_new_tokens, self.steps) < 1:
             raise ValueError("max_new_tokens and steps must be positive")
-        if self.block_size is not None and self.block_size != self.max_new_tokens:
-            raise ValueError("TSE uses one canvas: block_size must equal max_new_tokens")
+        if self.block_size is not None:
+            if not 1 <= self.block_size <= self.max_new_tokens:
+                raise ValueError("block_size must be between 1 and max_new_tokens")
+            if math.ceil(self.max_new_tokens / self.block_size) > self.steps:
+                raise ValueError("steps must provide at least one step per block")
         if not 0 <= self.alpha <= 1:
             raise ValueError("alpha must be in [0, 1]")
+        if not math.isfinite(self.disagreement_penalty) or self.disagreement_penalty < 0:
+            raise ValueError("disagreement_penalty must be finite and nonnegative")
+        if self.disagreement_penalty and (
+            self.position_source != "fused" or self.token_source != "fused"
+            or not 0 < self.alpha < 1
+        ):
+            raise ValueError("A disagreement penalty requires fused positions and tokens from both views")
+        if self.log_prob and (
+            self.position_source != "fused" or self.token_source != "fused"
+            or not 0 < self.alpha < 1 or self.disagreement_penalty != 0
+        ):
+            raise ValueError("Log-probability pooling requires both views, fused positions and tokens, and zero JSD penalty")
         for temperature in (self.temperature_a, self.temperature_b):
             if not math.isfinite(temperature) or temperature <= 0:
                 raise ValueError("softmax temperatures must be finite and positive")
@@ -82,6 +99,7 @@ class TSESampler(BaseSampler):
         auxiliary_inputs: list[torch.Tensor | list[int]] | None = None,
         trace_step: Callable[[dict], None] | None = None,
         trace_details: bool = False,
+        trace_distributions: bool = True,
     ) -> BaseSamplerOutput | torch.Tensor:
         """Return continuation IDs on the shared canvas, optionally with its history."""
         config = config or TSESamplerConfig()
@@ -108,7 +126,7 @@ class TSESampler(BaseSampler):
         position_source = sources[config.position_source]
         token_source = sources[config.token_source]
         required = {position_source, token_source}
-        if trace_step is not None:
+        if trace_step is not None and trace_distributions:
             required.add("fused")
         if "fused" in required:
             required.update(("a", "b"))
@@ -137,19 +155,28 @@ class TSESampler(BaseSampler):
             for name, view in views.items()
         }
         temperatures = {"a": config.temperature_a, "b": config.temperature_b}
-        # The schedule sets the count. All remaining masks compete for those slots.
-        transfers = get_num_transfer_tokens(
-            torch.ones((1, config.max_new_tokens), dtype=torch.bool),
-            config.steps,
-            self.scheduler,
-        )[0].tolist()
+        block_size = config.block_size or config.max_new_tokens
+        num_blocks = math.ceil(config.max_new_tokens / block_size)
+        steps_per_block, extra_steps = divmod(config.steps, num_blocks)
+        transfers = []
+        for block in range(num_blocks):
+            start = block * block_size
+            end = min(start + block_size, config.max_new_tokens)
+            counts = get_num_transfer_tokens(
+                torch.ones((1, end - start), dtype=torch.bool),
+                steps_per_block + (block < extra_steps),
+                self.scheduler,
+            )[0].tolist()
+            transfers.extend((end, count) for count in counts)
 
         filled = 0
         windowed = config.fusion_window != "full"
-        for step, count in enumerate(transfers):
+        for step, (block_end, count) in enumerate(transfers):
             progress_bin = 10 * filled // config.max_new_tokens
             active = not windowed or (progress_bin == 0) == (config.fusion_window == "early")
             step_required = required if active else {"a"}
+            geometric = active and config.log_prob
+            normalize = torch.log_softmax if geometric else torch.softmax
             distributions = {}
             for name, view in views.items():
                 if name not in step_required:
@@ -157,38 +184,70 @@ class TSESampler(BaseSampler):
                 if windowed and name == "b":
                     view.input_ids[rows[name], view_positions[name]] = continuation.to(view.input_ids.device)
                 logits = self._canvas_logits(models[name], view, rows[name], view_positions[name], suppress)
-                distributions[name] = torch.softmax(logits / temperatures[name], dim=-1).to(device)
+                distributions[name] = normalize(logits / temperatures[name], dim=-1).to(device)
                 del logits
-            if "fused" in step_required:
+            if geometric:
+                # Both weights are positive, so shared suppressed logits stay at -inf.
+                pooled = config.alpha * distributions["a"] + (1 - config.alpha) * distributions["b"]
+                distributions["fused"] = pooled.softmax(dim=-1)
+                del pooled
+                if trace_step is not None and trace_distributions:
+                    distributions["a"] = distributions["a"].exp()
+                    distributions["b"] = distributions["b"].exp()
+            elif "fused" in step_required:
                 distributions["fused"] = torch.lerp(
                     distributions["b"], distributions["a"], config.alpha
                 )
 
+            eligible = continuation == mask_id
+            eligible[:, block_end:] = False
             trace = None
-            if trace_step is not None and count:
-                if active:
+            if trace_step is not None and (count or not trace_distributions):
+                trace = {}
+                if active and trace_distributions:
                     trace = summarize_step(
-                        distributions, continuation[0] == mask_id, count, step, trace_details,
+                        distributions, eligible[0], count, step, trace_details,
                     )
-                else:
-                    trace = {
-                        "step": step,
-                        "masks_remaining": config.max_new_tokens - filled,
-                        "fraction_filled": filled / config.max_new_tokens,
-                        "progress_bin": progress_bin,
-                    }
+                trace.update(
+                    step=step,
+                    masks_remaining=config.max_new_tokens - filled,
+                    fraction_filled=filled / config.max_new_tokens,
+                    progress_bin=progress_bin,
+                )
 
             confidence = distributions[position_source if active else "a"].amax(dim=-1)
             proposals = distributions[token_source if active else "a"].argmax(dim=-1)
+            priority = confidence
+            penalize = active and config.disagreement_penalty > 0
+            if penalize:
+                jsd = self._eligible_jsd(distributions["a"], distributions["b"], eligible)
+                priority = confidence - config.disagreement_penalty * jsd
             del distributions
-            confidence.masked_fill_(continuation != mask_id, -torch.inf)
-            positions = confidence.topk(count, dim=1).indices
+            positions = priority.masked_fill_(~eligible, -torch.inf).topk(count, dim=1).indices
             tokens = proposals.gather(1, positions)
             continuation.scatter_(1, positions, tokens)
             if trace is not None:
-                if windowed:
-                    trace.update(fusion_active=active, committed_positions=positions[0].tolist(),
-                                 committed_token_ids=tokens[0].tolist())
+                if windowed or not trace_distributions or penalize or geometric:
+                    trace.update(
+                        fusion_active="fused" in step_required,
+                        committed_positions=positions[0].tolist(),
+                        committed_token_ids=tokens[0].tolist(),
+                    )
+                if geometric:
+                    trace.update(
+                        log_prob=True,
+                        committed_fused_confidence=confidence.gather(1, positions)[0].tolist(),
+                    )
+                if penalize:
+                    unpenalized = confidence.masked_fill(~eligible, -torch.inf).topk(count, dim=1).indices
+                    trace.update(
+                        disagreement_penalty=config.disagreement_penalty,
+                        mean_eligible_jsd=jsd[eligible].mean().item(),
+                        unpenalized_positions=unpenalized[0].tolist(),
+                        committed_jsd=jsd.gather(1, positions)[0].tolist(),
+                        committed_fused_confidence=confidence.gather(1, positions)[0].tolist(),
+                        committed_priority=priority.gather(1, positions)[0].tolist(),
+                    )
                 trace_step(trace)
             filled += count
 
@@ -202,6 +261,15 @@ class TSESampler(BaseSampler):
         if histories is not None:
             return BaseSamplerOutput(sequences=continuation, histories=histories)
         return continuation
+
+    @staticmethod
+    def _eligible_jsd(a, b, eligible):
+        jsd = a.new_zeros(eligible.shape)
+        # Bound temporary full-vocabulary tensors when using a large canvas.
+        for slots in eligible.nonzero().split(16):
+            rows, cols = slots.unbind(dim=1)
+            jsd[rows, cols] = jensen_shannon_divergence(a[rows, cols], b[rows, cols])
+        return jsd
 
     @staticmethod
     def _canvas_logits(model, view, rows, positions, suppress):

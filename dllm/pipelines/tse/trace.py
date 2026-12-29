@@ -3,7 +3,7 @@
 import torch
 
 
-def _jsd(a, b):
+def jensen_shannon_divergence(a, b):
     midpoint = (a + b) / 2
     # Entropy form handles exact zero probabilities, including suppressed tokens.
     return (torch.special.entr(midpoint) - (
@@ -102,12 +102,12 @@ def distribution_metrics(a, b, fused_tokens):
     a_mass, b_mass = a_kept.sum(-1), b_kept.sum(-1)
     a_tail = (1 - a_mass).clamp_min(0).unsqueeze(-1)
     b_tail = (1 - b_mass).clamp_min(0).unsqueeze(-1)
-    top32_jsd = _jsd(
+    top32_jsd = jensen_shannon_divergence(
         torch.cat((a_kept, a_tail), dim=-1),
         torch.cat((b_kept, b_tail), dim=-1),
     )
     outside = ~(ids == fused_tokens[:, None]).any(-1)
-    return torch.stack((_jsd(a, b), top32_jsd, a_mass, b_mass, outside), dim=-1)
+    return torch.stack((jensen_shannon_divergence(a, b), top32_jsd, a_mass, b_mass, outside), dim=-1)
 
 
 def diagnostic_distributions(offsets, distributions):

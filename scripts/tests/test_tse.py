@@ -228,8 +228,138 @@ def test_full_canvas_can_commit_last_position_first_and_suppresses_mask(sampler)
     result = sampler.sample([[3], [3, 3]], config)
     assert result.histories[1][1].tolist() == [5, 5, 5, 5, 1]
     assert result.sequences.tolist() == [[1] * 5, [1] * 5]
-    with pytest.raises(ValueError, match="block_size must equal max_new_tokens"):
-        TSESamplerConfig(max_new_tokens=5, block_size=2)
+    with pytest.raises(ValueError, match="at least one step per block"):
+        TSESamplerConfig(max_new_tokens=5, block_size=2, steps=2)
+
+
+@pytest.mark.parametrize("source, penalty", [("a", 0), ("fused", 0), ("fused", 0.1)])
+def test_blockwise_gsm8k_commits_four_tokens_per_step_in_block_order(sampler, source, penalty):
+    class LaterPositionDenoiser(ToyDenoiser):
+        def __call__(self, input_ids, attention_mask):
+            logits = torch.zeros((*input_ids.shape, 6))
+            logits[..., 1] = 1 + torch.arange(input_ids.shape[1]) / 256
+            self.calls.append(input_ids.clone())
+            return SimpleNamespace(logits=logits)
+
+    sampler.model = LaterPositionDenoiser()
+    sampler.auxiliary_model = LaterPositionDenoiser()
+    trace = []
+    config = TSESamplerConfig(
+        max_new_tokens=256, steps=64, block_size=16,
+        position_source=source, token_source=source,
+        disagreement_penalty=penalty,
+    )
+    output = sampler.sample([[3]], config, trace_step=trace.append, trace_distributions=False)
+    assert output.tolist() == [[1] * 256]
+    assert len(trace) == len(sampler.model.calls) == 64
+    assert len(sampler.auxiliary_model.calls) == (64 if source == "fused" else 0)
+    for step, row in enumerate(trace):
+        assert len(row["committed_positions"]) == 4
+        assert {pos // 16 for pos in row["committed_positions"]} == {step // 4}
+        assert row["masks_remaining"] == 256 - step * 4
+
+
+@pytest.mark.parametrize("log_prob", [False, True])
+def test_log_probability_pooling_ranks_slots_by_normalized_geometric_mean(sampler, log_prob):
+    class FixedDistributions(ToyDenoiser):
+        def __init__(self, first):
+            super().__init__()
+            self.probabilities = torch.tensor([first, [0.10, 0.81, 0.09]])
+
+        def __call__(self, input_ids, attention_mask):
+            self.calls.append(input_ids.clone())
+            logits = torch.full((*input_ids.shape, 6), -torch.inf)
+            logits[:, -2:, 1:4] = self.probabilities.log()
+            logits[..., 5] = 100  # The suppression rule must remove this mask logit.
+            return SimpleNamespace(logits=logits)
+
+    sampler.model = FixedDistributions([0.96, 0.03, 0.01])
+    sampler.auxiliary_model = FixedDistributions([0.58, 0.12, 0.30])
+    trace = []
+    config = TSESamplerConfig(max_new_tokens=2, steps=2, log_prob=log_prob)
+    result = sampler.sample([[3]], config, trace_step=trace.append, trace_distributions=False)
+    assert result.tolist() == [[1, 2]]
+    assert trace[0]["committed_positions"] == ([0] if log_prob else [1])
+    assert trace[0]["committed_token_ids"] == ([1] if log_prob else [2])
+    if log_prob:
+        expected = (sampler.model.probabilities[0] * sampler.auxiliary_model.probabilities[0]).sqrt()
+        assert trace[0]["committed_fused_confidence"] == pytest.approx(
+            [(expected[0] / expected.sum()).item()]
+        )
+    assert len(sampler.model.calls) == len(sampler.auxiliary_model.calls) == 2
+
+
+def test_disagreement_penalty_changes_slot_and_keeps_fused_token_and_commit_count(sampler):
+    class FixedDistributions(ToyDenoiser):
+        def __init__(self, first):
+            super().__init__()
+            self.probabilities = torch.tensor([first, [0.305, 0.695]])
+
+        def __call__(self, input_ids, attention_mask):
+            self.calls.append(input_ids.clone())
+            logits = torch.full((*input_ids.shape, 6), -torch.inf)
+            logits[:, -2:, 1:3] = self.probabilities.log()
+            return SimpleNamespace(logits=logits)
+
+    sampler.model = FixedDistributions([0.9, 0.1])
+    sampler.auxiliary_model = FixedDistributions([0.5, 0.5])
+    for penalty, first_position, first_token in [(0, 0, 1), (0.1, 1, 2)]:
+        trace = []
+        config = TSESamplerConfig(max_new_tokens=2, steps=2, disagreement_penalty=penalty)
+        result = sampler.sample([[3]], config, trace_step=trace.append, trace_distributions=False)
+        assert result.tolist() == [[1, 2]]
+        assert [row["committed_positions"] for row in trace] == [
+            [first_position], [1 - first_position],
+        ]
+        assert trace[0]["committed_token_ids"] == [first_token]
+        if penalty:
+            assert trace[0]["unpenalized_positions"] == [0]
+            assert trace[0]["mean_eligible_jsd"] > 0
+            assert trace[0]["committed_jsd"] == pytest.approx([0.0], abs=1e-6)
+            assert trace[0]["committed_priority"] == pytest.approx([0.695])
+    assert len(sampler.model.calls) == len(sampler.auxiliary_model.calls) == 4
+
+
+@pytest.mark.parametrize("source", ["a", "fused"])
+def test_cross_task_trace_reconstructs_canvas_without_extra_passes(sampler, source, tmp_path):
+    from lm_eval.api.instance import Instance
+
+    sampler.auxiliary_model = ToyDenoiser(prefer_b=True)
+
+    class Tokenizer:
+        eos_token_id = 0
+
+        def __call__(self, prompt):
+            return {"input_ids": [3]}
+
+        def decode(self, tokens, **kwargs):
+            return " ".join(map(str, tokens))
+
+    harness = object.__new__(LLaDATSEEvalHarness)
+    harness.tokenizer = Tokenizer()
+    harness.instruction_a = harness.instruction_b = ""
+    harness.study = None
+    harness.trace_output = tmp_path / "trajectories.jsonl"
+    harness.context_limit = 16
+    harness.batch_size = 1
+    harness.sampler = sampler
+    harness.sampler_config = TSESamplerConfig(
+        max_new_tokens=2, steps=2, position_source=source, token_source=source,
+    )
+    request = Instance("generate_until", {"prompt": "example"}, ("example", {}), 0,
+                       metadata=("ifeval", 7, 1))
+    response, = harness.generate_until([request])
+    saved = json.loads(harness.trace_output.read_text())
+    assert (saved["task"], saved["doc_id"], saved["response"]) == ("ifeval", 7, response)
+    commits = {
+        position: token
+        for step in saved["trace"]
+        for position, token in zip(step["committed_positions"], step["committed_token_ids"])
+    }
+    assert [commits[i] for i in range(2)] == list(map(int, response.split()))
+    assert [step["fusion_active"] for step in saved["trace"]] == [source == "fused"] * 2
+    assert len(sampler.model.calls) == 2
+    assert len(sampler.auxiliary_model.calls) == (2 if source == "fused" else 0)
 
 
 def test_chat_prompt_pair_survives_request_copy():
