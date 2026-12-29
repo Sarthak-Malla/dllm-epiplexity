@@ -1,0 +1,3 @@
+include: _humaneval.yaml
+task: conv_humaneval_r1
+doc_to_text: "Complete the following Python function so that it passes the tests:\n```python\n{{ prompt }}\n```\n"

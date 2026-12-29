@@ -1,0 +1,27 @@
+# math500_5shot from dllm-crosscheck. The rN files only change the example order.
+dataset_path: HuggingFaceH4/MATH-500
+dataset_name: default
+output_type: generate_until
+test_split: test
+process_docs: !function reruns_math.process_docs
+doc_to_text: "Solve the following math problem. Show your reasoning, and end with a final answer. {{problem}}\nAnswer:"
+doc_to_target: "{{answer}}"
+num_fewshot: 5
+generation_kwargs:
+  until:
+    - "Problem:"
+    - "Solve the following math problem"
+  do_sample: false
+  temperature: 0
+process_results: !function reruns_math.process_results
+filter_list:
+  - name: final_answer
+    filter:
+      - function: custom
+        filter_fn: !function reruns_math.filter_answers
+metric_list:
+  - metric: exact_match
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0

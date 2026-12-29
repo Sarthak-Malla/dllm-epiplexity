@@ -1,0 +1,3 @@
+include: _humaneval.yaml
+task: conv_humaneval_r3
+doc_to_text: "Read the following problem carefully, then write a correct Python solution that passes the tests:\n```python\n{{ prompt }}\n```\n"

@@ -1,0 +1,6 @@
+include: _math500.yaml
+task: conv_math500_r2
+fewshot_config:
+  sampler: first_n
+  samples: !function reruns_math.r2
+  doc_to_target: "{{solution}}"
