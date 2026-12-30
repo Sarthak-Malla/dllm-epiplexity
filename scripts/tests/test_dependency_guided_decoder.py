@@ -904,6 +904,32 @@ def test_corrected_entropy_budget_max_confidence_uses_one_forward_per_action(
         assert all(torch.equal(a, b) for a, b in zip(output.histories, reference.histories))
 
 
+@pytest.mark.parametrize("block_size", (4, 12))
+def test_max_confidence_fills_the_canvas_when_predicted_end_tokens_are_suppressed(
+    block_size,
+):
+    """Suppressed predictions have zero confidence but must still be committed."""
+    model = _make_tiny_llada()
+    canvas = torch.tensor([[3, 4] + [31] * 12])
+    with torch.no_grad():
+        predicted = model(canvas).logits[0, 2:].argmax(dim=-1).unique().tolist()
+    sampler = DependencyNonLookaheadSampler(model=model, tokenizer=_tokenizer())
+    config = DependencyNonLookaheadSamplerConfig(
+        max_new_tokens=12, block_size=block_size, steps=12, temperature=0.0,
+        return_dict=True, candidate_budget=4, dependency_last_n_layers=2,
+        dependency_max_action_size=block_size, dependency_entropy_budget=2.0,
+        dependency_seed_strategy="incoming", dependency_seed_entropy_weight=1.0,
+        diagnostic_metadata=True, suppress_tokens=[31],
+        begin_suppress_tokens=predicted,
+    )
+    output = sampler.sample([[3, 4]], config=config)
+    steps = output.diagnostics[0]
+    assert not torch.any(output.sequences == _tokenizer().mask_token_id)
+    assert sum(step["commit_k"] for step in steps) == 12
+    assert len(steps) == len(output.histories) - 1 <= 12
+    assert steps[0]["selected_candidate"]["mean_confidence"] == 0.0
+
+
 def test_non_lookahead_diagnostics_preserve_stochastic_path_and_block_labels():
     sampler = DependencyNonLookaheadSampler(model=_make_tiny_llada(), tokenizer=_tokenizer())
     config = DependencyNonLookaheadSamplerConfig(

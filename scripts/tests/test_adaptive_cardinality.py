@@ -485,6 +485,38 @@ def test_vectorized_stopped_subset_matches_scalar_reference(
     assert reason == expected_reason
 
 
+@pytest.mark.parametrize("entropy_scale", (0.0, 0.01, 0.05, 0.3, 3.0))
+@pytest.mark.parametrize("position_count", (16, 64, 200))
+def test_early_growth_exit_never_changes_the_entropy_budget_result(
+    monkeypatch, entropy_scale, position_count,
+):
+    generator = torch.Generator().manual_seed(position_count)
+    conflict = torch.rand((position_count, position_count), generator=generator)
+    arguments = {
+        "eligible_positions": list(range(position_count)),
+        "maximum_action_size": position_count,
+        "utility": torch.rand(position_count, generator=generator),
+        "entropy": torch.rand(position_count, generator=generator) * entropy_scale,
+        "confidence": torch.rand(position_count, generator=generator),
+        "conflict": 0.5 * (conflict + conflict.T),
+        "conflict_penalty": 1.0,
+        "stopping_rule": "entropy_budget",
+        "utility_threshold": 0.0,
+        "entropy_budget": 2.0,
+    }
+    for seed in (0, position_count // 2, position_count - 1):
+        results = []
+        for interval in (position_count + 1, 32, 2):
+            monkeypatch.setattr(
+                adaptive_cardinality, "_GROWTH_CHECK_INTERVAL", interval,
+            )
+            results.append(
+                _construct_stopped_soft_full_subset(seed=seed, **arguments)
+            )
+        assert results[1] == results[0]
+        assert results[2] == results[0]
+
+
 def test_full_set_candidate_avoids_rebuilding_duplicate_for_every_seed(monkeypatch):
     dependency = torch.zeros((1, 64, 64), dtype=torch.float32)
     entropy = torch.zeros((1, 64), dtype=torch.float32)

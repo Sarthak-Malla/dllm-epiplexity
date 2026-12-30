@@ -49,6 +49,8 @@ SIZE_SCORING_RULES = (
     "size_penalty",
 )
 STOPPING_RULES = ("marginal_utility", "entropy_budget")
+# Large canvases check the entropy budget once per this many grown positions.
+_GROWTH_CHECK_INTERVAL = 32
 
 
 def parse_action_sizes(value: str | Iterable[int]) -> tuple[int, ...]:
@@ -175,6 +177,7 @@ def _construct_stopped_soft_full_subset(
     selected_indices[0] = seed
     accepted_marginals[0] = utility[seed]
     selected_mask[seed] = True
+    grown_count = growth_limit
     for selected_count in range(1, growth_limit):
         current_indices = selected_indices[:selected_count]
         selected_confidence = confidence.index_select(0, current_indices)
@@ -191,6 +194,19 @@ def _construct_stopped_soft_full_subset(
         selected_indices[selected_count] = chosen
         accepted_marginals[selected_count] = chosen_marginal
         selected_mask[chosen] = True
+        if (
+            stopping_rule == "entropy_budget"
+            and (selected_count + 1) % _GROWTH_CHECK_INTERVAL == 0
+        ):
+            # Entropies are nonnegative, so once this prefix is over budget the
+            # exact rule below must stop inside it. The margin keeps rounding from
+            # ending growth early; growing too far never changes the result.
+            prefix = entropy.index_select(0, selected_indices[: selected_count + 1])
+            if float(prefix.double().sum()) > entropy_budget + 1e-6:
+                grown_count = selected_count + 1
+                break
+    selected_indices = selected_indices[:grown_count]
+    accepted_marginals = accepted_marginals[:grown_count]
 
     # Transfer the completed greedy path in bulk. Stopping never influences
     # which position would be selected next, so applying the rule to this path
@@ -205,7 +221,7 @@ def _construct_stopped_soft_full_subset(
         if growth_limit < maximum_action_size
         else "maximum_action_size"
     )
-    for index in range(1, growth_limit):
+    for index in range(1, grown_count):
         chosen_marginal = float(marginal_path[index])
         if (
             stopping_rule == "marginal_utility"
