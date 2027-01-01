@@ -263,3 +263,19 @@ When LLaDA and Dream disagree, part of each draft and its final answer are hidde
 ## 035 · 2026-12-29 · Conversion test extended to MATH500, MBPP and HumanEval, not run
 
 Mixed LLaDA and Dream voting did not beat LLaDA-only voting on GSM8K (1,054 against 1,057 of 1,319, `/home/juan.guevara/naruto/dllm-crosscheck/experiments/agreement/README.md`, entry 004). The conversion test is the remaining check of whether the second model adds anything. It now also covers MATH500 (answers compared with Math-Verify), MBPP and HumanEval (programs compared by their outputs on the prompt examples). Checks on saved answers passed. Rules, settings, limits and commands are in `/home/juan.guevara/naruto/dllm-linear-probe/experiments/conversion/README.md`. Results are pending.
+
+## 036 · 2026-12-31 · Conversion test failed on GSM8K
+
+The conversion test got 1,050 of 1,319 on GSM8K, against 1,063 for plain reruns and 1,051 when each model refills its own draft (job 537560). Both parts of the fixed rule failed. MATH500 and HumanEval refills finished with small, unclear differences from self-refilling. MBPP ran out of memory and must be resumed. Details are in `/home/juan.guevara/naruto/dllm-linear-probe/experiments/conversion/README.md`, entries 012 to 014.
+
+## 037 · 2026-12-31 · Order experiment built
+
+New question: does averaging two diffusion models fail because it also changes where they write next? The test averages LLaDA-8B and LLaDA-1.5 strictly left to right and in free order, on GSM8K and HumanEval. Code and 18 tests are done. No GPU run has started. Saved four-token runs point against the idea: on the same 475 questions, fusion lost 11 shared right answers at block 256 and 30 at block 16. The reasoning, rule and commands are in `/home/juan.guevara/naruto/dllm-linear-probe/experiments/order_fusion/README.md`.
+
+## 038 · 2027-01-01 · MBPP conversion finished, order jobs failed on a faulty node
+
+MBPP conversion got 242 of 500, against 229 for Dream alone and 243 with self-refilling (job 548818). The five order jobs failed on gpu-32 before loading a model and must be submitted again. Details are in `/home/juan.guevara/naruto/dllm-linear-probe/experiments/conversion/README.md` (entry 017) and `/home/juan.guevara/naruto/dllm-linear-probe/experiments/order_fusion/README.md` (entry 005).
+
+## 039 · 2027-01-01 · Handoff to another account
+
+The order experiment no longer depends on paths of this account. The state, setup and next steps are in `/home/juan.guevara/naruto/dllm-linear-probe/experiments/HANDOFF.md`.
