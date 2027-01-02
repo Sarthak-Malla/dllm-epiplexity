@@ -1,0 +1,24 @@
+# lm-eval's humaneval_instruct. The rN files only change the instruction.
+dataset_path: openai/openai_humaneval
+unsafe_code: true
+output_type: generate_until
+test_split: test
+doc_to_target: "{{test}}\ncheck({{entry_point}})"
+gen_prefix: "Here is the completed function:\n```python\n{{ prompt }}\n"
+metric_list:
+  - metric: !function reruns_code.pass_at_k
+    aggregation: mean
+    higher_is_better: true
+    k: [1]
+generation_kwargs:
+  until: ["\nclass", "\ndef", "\n#", "\nif", "\nprint"]
+  max_gen_toks: 1024
+  do_sample: false
+num_fewshot: 0
+filter_list:
+  - name: create_test
+    filter:
+      - function: custom
+        filter_fn: !function reruns_code.build_predictions_instruct
+metadata:
+  version: 4.0

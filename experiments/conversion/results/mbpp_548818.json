@@ -1,0 +1,92 @@
+{
+  "task": "mbpp",
+  "base": "dream",
+  "questions": 500,
+  "disputes": 368,
+  "reruns": [],
+  "methods": {
+    "llada": {
+      "correct": 137,
+      "passes": 256.0,
+      "gpu_hours": 4.41
+    },
+    "dream": {
+      "correct": 229,
+      "passes": 256.0,
+      "gpu_hours": 3.74
+    },
+    "either_draft_right": {
+      "correct": 258,
+      "passes": 512.0,
+      "gpu_hours": 8.15
+    },
+    "peer_alone": {
+      "correct": 242,
+      "passes": 535.2,
+      "gpu_hours": 8.52
+    },
+    "self_alone": {
+      "correct": 243,
+      "passes": 535.0,
+      "gpu_hours": 8.45
+    }
+  },
+  "outcomes": {
+    "peer": {
+      "neither": {
+        "questions": 187,
+        "llada_right": 2,
+        "dream_right": 36
+      },
+      "both": {
+        "questions": 16,
+        "llada_right": 3,
+        "dream_right": 6
+      },
+      "only dream's draft": {
+        "questions": 124,
+        "llada_right": 2,
+        "dream_right": 70
+      },
+      "only llada's draft": {
+        "questions": 41,
+        "llada_right": 22,
+        "dream_right": 9
+      }
+    },
+    "self": {
+      "neither": {
+        "questions": 147,
+        "llada_right": 7,
+        "dream_right": 10
+      },
+      "both": {
+        "questions": 40,
+        "llada_right": 5,
+        "dream_right": 24
+      },
+      "only dream's draft": {
+        "questions": 147,
+        "llada_right": 1,
+        "dream_right": 85
+      },
+      "only llada's draft": {
+        "questions": 34,
+        "llada_right": 16,
+        "dream_right": 2
+      }
+    }
+  },
+  "tests": {
+    "peer_alone vs dream": {
+      "fixes": 22,
+      "breaks": 9,
+      "p": 0.029449373483657837
+    },
+    "peer_alone vs self_alone": {
+      "fixes": 8,
+      "breaks": 9,
+      "p": 1.0
+    }
+  }
+}

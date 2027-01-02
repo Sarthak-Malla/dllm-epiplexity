@@ -1,0 +1,127 @@
+{
+  "questions": 1319,
+  "disputes": 619,
+  "methods": {
+    "llada": {
+      "correct": 934,
+      "passes": 64.0
+    },
+    "dream": {
+      "correct": 827,
+      "passes": 64.0
+    },
+    "one_rerun": {
+      "correct": 1023,
+      "passes": 158.0
+    },
+    "two_reruns": {
+      "correct": 1063,
+      "passes": 170.6
+    },
+    "with_llada15": {
+      "correct": 1076,
+      "passes": 170.6
+    },
+    "peer_alone": {
+      "correct": 991,
+      "passes": 154.6
+    },
+    "peer_full": {
+      "correct": 1050,
+      "passes": 169.7
+    },
+    "self_alone": {
+      "correct": 996,
+      "passes": 155.5
+    },
+    "self_full": {
+      "correct": 1051,
+      "passes": 171.6
+    }
+  },
+  "outcomes": {
+    "peer": {
+      "only llada's draft": {
+        "questions": 173,
+        "llada_right": 117,
+        "dream_right": 4
+      },
+      "both": {
+        "questions": 225,
+        "llada_right": 116,
+        "dream_right": 72
+      },
+      "only dream's draft": {
+        "questions": 136,
+        "llada_right": 11,
+        "dream_right": 68
+      },
+      "neither": {
+        "questions": 85,
+        "llada_right": 15,
+        "dream_right": 8
+      }
+    },
+    "self": {
+      "only llada's draft": {
+        "questions": 166,
+        "llada_right": 115,
+        "dream_right": 3
+      },
+      "both": {
+        "questions": 280,
+        "llada_right": 136,
+        "dream_right": 82
+      },
+      "only dream's draft": {
+        "questions": 120,
+        "llada_right": 3,
+        "dream_right": 65
+      },
+      "neither": {
+        "questions": 53,
+        "llada_right": 5,
+        "dream_right": 2
+      }
+    }
+  },
+  "tests": {
+    "peer_full vs llada": {
+      "fixes": 133,
+      "breaks": 17,
+      "p": 1.7309935519822622e-23
+    },
+    "peer_full vs two_reruns": {
+      "fixes": 28,
+      "breaks": 41,
+      "p": 0.14803218069275836
+    },
+    "peer_full vs with_llada15": {
+      "fixes": 28,
+      "breaks": 54,
+      "p": 0.00543592487756628
+    },
+    "peer_full vs self_full": {
+      "fixes": 14,
+      "breaks": 15,
+      "p": 1.0
+    },
+    "peer_alone vs llada": {
+      "fixes": 68,
+      "breaks": 11,
+      "p": 3.544560973532992e-11
+    },
+    "peer_alone vs one_rerun": {
+      "fixes": 33,
+      "breaks": 65,
+      "p": 0.0016005802102081266
+    },
+    "peer_alone vs self_alone": {
+      "fixes": 16,
+      "breaks": 21,
+      "p": 0.5113757815852296
+    }
+  },
+  "pass_beats_reruns": false,
+  "pass_peer_needed": false
+}

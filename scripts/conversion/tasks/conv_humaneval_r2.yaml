@@ -1,0 +1,3 @@
+include: _humaneval.yaml
+task: conv_humaneval_r2
+doc_to_text: "You are an expert Python programmer. Solve the following problem and make sure that your code passes the tests:\n```python\n{{ prompt }}\n```\n"
