@@ -1,0 +1,25 @@
+# BBH with its three worked examples. Questions and examples are frozen in scripts/rewrite/data/bbh.jsonl.
+# generate.py sets the data file and picks the order of the examples. Scores come from tasks.py.
+task: rewrite_bbh
+dataset_path: json
+output_type: generate_until
+test_split: test
+doc_to_text: "{{shots_1}}Q: {{input}}\nA: Let's think step by step.\n"
+doc_to_target: "{{target}}"
+target_delimiter: ""
+num_fewshot: 0
+generation_kwargs:
+  until: ["Q:", "</s>", "<|im_end|>"]
+  do_sample: false
+filter_list:
+  - name: get-answer
+    filter:
+      - function: regex
+        regex_pattern: '(?<=the answer is )(.*)(?=.)'
+      - function: take_first
+metric_list:
+  - metric: exact_match
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0
